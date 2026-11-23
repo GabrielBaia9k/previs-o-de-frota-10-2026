@@ -1,5 +1,5 @@
 # ==============================================================================
-# previsoes_multivariada.R | MULTIVARIADA-FRONTEND-3-ORDEM-ANALISE
+# previsoes_multivariada.R | MULTIVARIADA-FRONTEND-4-SCATTER-HEATMAP
 # Template: secoes de projecoes/validacao de modulos/previsoes_todos.R.
 # Carregar depois desse modulo: leitores, metricas, graficos e exportadores pt_*
 # sao compartilhados. Este arquivo define somente UI/servidor Shiny.
@@ -17,6 +17,11 @@
 # Previsoes_output/multivariada/diagnosticos/correlacoes.csv
 #   Localidade,Inicio_treino,Fim_treino,Variavel,Defasagem,Transformacao,N_pares,
 #   Pearson,Spearman
+# Previsoes_output/multivariada/diagnosticos/correlacoes_pares_mensais.csv
+#   Localidade,Inicio_treino,Fim_treino,Variavel,Defasagem,Transformacao,Data,
+#   Data_Variavel,Veiculos,Valor_Variavel,Posto_Veiculos,Posto_Variavel
+# Pares e postos calculados pelo produtor local. Pearson: valores originais;
+# Spearman: postos medios nos empates. Shiny apenas le, valida, filtra e desenha.
 # Previsoes_output/multivariada/diagnosticos/importancia_preditiva.csv
 #   Localidade,Inicio_treino,Fim_treino,Variavel,Defasagem,Transformacao,N_pares,
 #   Modelo,Inicio_teste,Fim_teste,MAE_completo,MAE_sem_variavel,Importancia_pct
@@ -122,6 +127,214 @@ pm_ler_indicadores <- function(caminho, tipo = c("correlacoes", "importancia")) 
   })
 }
 
+# --- Pares mensais dos scatters: leitor independente dos coeficientes -----------
+pm_pares_vazios <- function() {
+  data.frame(Localidade = character(), Inicio_treino = as.Date(character()),
+    Fim_treino = as.Date(character()), Variavel = character(), Defasagem = integer(),
+    Transformacao = character(), Data = as.Date(character()), Data_Variavel = as.Date(character()),
+    Veiculos = numeric(), Valor_Variavel = numeric(), Posto_Veiculos = numeric(),
+    Posto_Variavel = numeric(), stringsAsFactors = FALSE)
+}
+
+pm_chave_par <- function(dados) {
+  if (!nrow(dados)) return(character())
+  # Chave imprimivel para selectInput; prefixos de tamanho evitam ambiguidades.
+  paste0(nchar(dados$Variavel), ":", dados$Variavel, "|", dados$Defasagem, "|",
+    nchar(dados$Transformacao), ":", dados$Transformacao)
+}
+
+pm_ler_pares <- function(caminho) {
+  vazio <- pm_pares_vazios()
+  tryCatch({
+    dados <- pt_ler_csv(caminho)
+    if (!all(names(vazio) %in% names(dados))) stop("Colunas ausentes no CSV de pares mensais.")
+    dados <- dados[names(vazio)]
+    for (campo in c("Localidade", "Variavel", "Transformacao")) {
+      dados[[campo]] <- trimws(dados[[campo]])
+      if (anyNA(dados[[campo]]) || any(!nzchar(dados[[campo]]))) stop("Identificacao ausente em ", campo)
+    }
+    dados$Localidade <- pt_normalizar_localidade(dados$Localidade)
+    for (campo in c("Inicio_treino", "Fim_treino", "Data", "Data_Variavel")) {
+      d <- as.Date(dados[[campo]], format = "%Y-%m-%d")
+      if (anyNA(d) || any(format(d, "%Y-%m-%d") != dados[[campo]])) stop("Data invalida em ", campo)
+      dados[[campo]] <- d
+    }
+    if (any(dados$Inicio_treino > dados$Fim_treino | dados$Data < dados$Inicio_treino |
+        dados$Data > dados$Fim_treino | dados$Data_Variavel < dados$Inicio_treino |
+        dados$Data_Variavel > dados$Fim_treino) ||
+        any(format(dados$Data, "%d") != "01" | format(dados$Data_Variavel, "%d") != "01")) {
+      stop("Par fora do calendario/treinamento declarado.")
+    }
+    for (campo in c("Defasagem", "Veiculos", "Valor_Variavel", "Posto_Veiculos", "Posto_Variavel")) {
+      valor <- pt_numero(dados[[campo]])
+      if (any(!is.finite(valor))) stop("Valor ausente/invalido no par: ", campo)
+      dados[[campo]] <- valor
+    }
+    lag <- dados$Defasagem
+    if (any(lag < 0 | lag != floor(lag) | lag > .Machine$integer.max)) stop("Defasagem invalida.")
+    dados$Defasagem <- as.integer(lag)
+    mes <- function(d) as.integer(format(d, "%Y"))*12L + as.integer(format(d, "%m"))
+    if (any(mes(dados$Data) - mes(dados$Data_Variavel) != lag)) stop("Datas nao correspondem a defasagem.")
+    chave <- paste(pt_chave_localidade(dados$Localidade), dados$Inicio_treino,
+      dados$Fim_treino, pm_chave_par(dados), sep = "|")
+    if (anyDuplicated(data.frame(chave, Data = dados$Data))) stop("Par mensal duplicado.")
+    grupo <- match(chave, unique(chave))
+    n <- tabulate(grupo)[grupo]
+    if (any(dados$Posto_Veiculos < 1 | dados$Posto_Variavel < 1 |
+        dados$Posto_Veiculos > n | dados$Posto_Variavel > n)) stop("Postos fora do numero de pares.")
+    list(dados = dados, avisos = character())
+  }, error = function(e) list(dados = vazio, avisos = paste0(
+    "Dispersao indisponivel: ", conditionMessage(e),
+    " Gere novamente os CSVs com pearson_spearman.R atualizado.")))
+}
+
+pm_selecionar_pares <- function(pares, coeficiente) {
+  if (nrow(coeficiente) != 1L) return(list(dados = pm_pares_vazios(), avisos = character()))
+  c <- coeficiente[1L, ]
+  i <- pt_chave_localidade(pares$Localidade) == pt_chave_localidade(c$Localidade) &
+    pares$Inicio_treino == c$Inicio_treino & pares$Fim_treino == c$Fim_treino &
+    pm_chave_par(pares) == pm_chave_par(c)
+  dados <- pares[i, , drop = FALSE]
+  if (nrow(dados) != c$N_pares) return(list(dados = pm_pares_vazios(), avisos = paste0(
+    "Pares da dispersao (", nrow(dados), ") diferem de N_pares (", c$N_pares,
+    "). Gere novamente os dois CSVs de correlacao juntos.")))
+  list(dados = dados[order(dados$Data), , drop = FALSE], avisos = character())
+}
+
+pm_rotulo_variavel <- function(x) {
+  if (!length(x)) return(character())
+  rotulos <- c(IBCR_PA_DIF1_MENSAL = "Variação mensal do IBCR-PA",
+    "população_mensal_interpolada" = "População municipal interpolada",
+    POPULACAO_MENSAL_INTERPOLADA = "População municipal interpolada",
+    POPULACAO_PA_MENSAL_INTERPOLADA = "População estadual interpolada")
+  i <- match(x, names(rotulos))
+  ifelse(is.na(i), x, unname(rotulos[i]))
+}
+
+pm_rotulo_par <- function(dados) {
+  if (!nrow(dados)) return(character())
+  paste0(pm_rotulo_variavel(dados$Variavel), " | lag ", dados$Defasagem, " | ", dados$Transformacao)
+}
+
+pm_numero_grafico <- function(x, casas = 3L) {
+  ifelse(is.finite(x), formatC(x, format = "f", digits = casas,
+    decimal.mark = ",", big.mark = "."), "N/A")
+}
+
+# Opcoes explicitas das series ECharts preservam datas/valores no tooltip sem
+# depender da posicao de campos extras nos arrays internos de e_scatter().
+pm_widget_correlacao <- function(opcoes) {
+  grafico <- echarts4r::e_charts() |>
+    echarts4r::e_list(opcoes)
+  htmlwidgets::onRender(grafico, "function(el, x) {
+    var card = el.closest('.card');
+    if (!card || !window.jQuery) return;
+    var ns = '.corr' + el.id.replace(/[^a-zA-Z0-9]/g, '');
+    var resize = function() { setTimeout(function() {
+      var chart = window.echarts && window.echarts.getInstanceByDom(el);
+      if (chart) chart.resize();
+    }, 250); };
+    window.jQuery(card).off(ns).on('maximized.lte.cardwidget' + ns +
+      ' minimized.lte.cardwidget' + ns + ' expanded.lte.cardwidget' + ns, resize);
+  }")
+}
+
+pm_grafico_scatter <- function(pares, coeficiente, metodo = c("Pearson", "Spearman")) {
+  metodo <- match.arg(metodo)
+  shiny::validate(shiny::need(nrow(coeficiente) == 1L, "Selecione a variável e o treinamento da dispersão."),
+    shiny::need(nrow(pares) > 0L, "Sem pares mensais válidos neste recorte. Verifique os avisos acima."))
+  postos <- metodo == "Spearman"
+  titulo_x <- pm_rotulo_variavel(coeficiente$Variavel)
+  titulo_y <- "Veículos por mês"
+  if (postos) { titulo_x <- "Posto da variável explicativa"; titulo_y <- "Posto dos veículos" }
+  xx <- if (postos) pares$Posto_Variavel else pares$Valor_Variavel
+  yy <- if (postos) pares$Posto_Veiculos else pares$Veiculos
+  anos <- format(pares$Data, "%Y")
+  grupos <- split(seq_len(nrow(pares)), anos)
+  escapar <- function(x) as.character(htmltools::htmlEscape(x))
+  series <- lapply(names(grupos), function(ano) list(name = ano, type = "scatter",
+    symbolSize = 7, itemStyle = list(opacity = 0.8), data = lapply(grupos[[ano]], function(i) list(
+      value = list(xx[i], yy[i]), tooltip = paste0(
+        "<strong>", escapar(format(pares$Data[i], "%m/%Y")), "</strong><br>",
+        escapar(pm_rotulo_variavel(pares$Variavel[i])), ": ", pm_numero_grafico(pares$Valor_Variavel[i]),
+        "<br>Veículos: ", pm_numero_grafico(pares$Veiculos[i]),
+        "<br>Mês da variável: ", format(pares$Data_Variavel[i], "%m/%Y"),
+        if (postos) paste0("<br>Postos: variável ", pm_numero_grafico(xx[i], 1L),
+          "; veículos ", pm_numero_grafico(yy[i], 1L)) else "",
+        "<br>", metodo, ": ", pm_numero_grafico(coeficiente[[metodo]]),
+        " | pares: ", coeficiente$N_pares)))))
+  pm_widget_correlacao(list(animation = FALSE,
+    color = c("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00", "#332288", "#88CCEE", "#AA4499"),
+    title = list(text = paste0(metodo, if (postos) " — dispersão dos postos" else " — dispersão mensal"),
+      subtext = paste0(format(coeficiente$Inicio_treino, "%m/%Y"), "–", format(coeficiente$Fim_treino, "%m/%Y"),
+        " | ", metodo, " = ", pm_numero_grafico(coeficiente[[metodo]]), " | N = ", coeficiente$N_pares),
+      textStyle = list(fontSize = 14)),
+    legend = list(type = "scroll", top = 55, selectedMode = "multiple", data = names(grupos)),
+    grid = list(top = 100, bottom = 62, left = 20, right = 20, containLabel = TRUE),
+    xAxis = list(type = "value", name = titulo_x, nameLocation = "middle", nameGap = 38, scale = TRUE),
+    yAxis = list(type = "value", name = titulo_y, nameLocation = "end", scale = TRUE),
+    tooltip = list(trigger = "item", confine = TRUE,
+      formatter = htmlwidgets::JS("function(p){return p.data.tooltip || ''; }")), series = series))
+}
+
+pm_grafico_heatmap <- function(dados, metodo = c("Pearson", "Spearman")) {
+  metodo <- match.arg(metodo)
+  shiny::validate(shiny::need(nrow(dados) > 0L, "Sem coeficientes para esta localidade."))
+  periodos <- unique(dados[c("Inicio_treino", "Fim_treino")])
+  periodos <- periodos[order(periodos$Inicio_treino, periodos$Fim_treino), , drop = FALSE]
+  periodos$chave <- paste(periodos$Inicio_treino, periodos$Fim_treino, sep = "|")
+  rotulos <- paste(format(periodos$Inicio_treino, "%Y"), format(periodos$Fim_treino, "%Y"), sep = "–")
+  if (anyDuplicated(rotulos)) rotulos <- paste(format(periodos$Inicio_treino, "%m/%Y"),
+    format(periodos$Fim_treino, "%m/%Y"), sep = "–")
+  variaveis <- unique(dados[c("Variavel", "Defasagem", "Transformacao")])
+  variaveis <- variaveis[order(variaveis$Variavel, variaveis$Defasagem, variaveis$Transformacao), , drop = FALSE]
+  ids <- pm_chave_par(variaveis)
+  etiquetas <- paste0(pm_rotulo_variavel(variaveis$Variavel), "\nlag ", variaveis$Defasagem,
+    " | ", variaveis$Transformacao)
+  celulas <- expand.grid(periodo = seq_len(nrow(periodos)), variavel = seq_len(nrow(variaveis)))
+  chave <- paste(pm_chave_par(dados), dados$Inicio_treino, dados$Fim_treino, sep = "|")
+  procuradas <- paste(ids[celulas$variavel], periodos$Inicio_treino[celulas$periodo],
+    periodos$Fim_treino[celulas$periodo], sep = "|")
+  i <- match(procuradas, chave)
+  valores <- dados[[metodo]][i]
+  pontos <- lapply(seq_len(nrow(celulas)), function(j) {
+    p <- celulas$periodo[j]; v <- celulas$variavel[j]
+    list(value = if (is.finite(valores[j])) list(p - 1L, v - 1L, valores[j]) else list(p - 1L, v - 1L),
+      rotulo = pm_numero_grafico(valores[j]), tooltip = paste0(
+        as.character(htmltools::htmlEscape(pm_rotulo_par(variaveis[v, ]))),
+        "<br>Treinamento: ", format(periodos$Inicio_treino[p], "%m/%Y"), "–", format(periodos$Fim_treino[p], "%m/%Y"),
+        "<br>", metodo, ": ", pm_numero_grafico(valores[j]), "<br>Pares: ",
+        if (is.na(i[j])) "registro ausente" else dados$N_pares[i[j]]))
+  })
+  # NA recebe geometria cinza propria, sem inventar coeficiente zero ou um.
+  ausentes <- !is.finite(valores)
+  sem_dados <- list(type = "custom", name = "N/A", coordinateSystem = "cartesian2d",
+    encode = list(x = 0, y = 1), data = pontos[ausentes], renderItem = htmlwidgets::JS(
+      "function(params, api) {
+        var c = api.coord([api.value(0), api.value(1)]), s = api.size([1, 1]);
+        var w = Math.abs(s[0]), h = Math.abs(s[1]);
+        return {type:'group',children:[
+          {type:'rect',shape:{x:c[0]-w/2,y:c[1]-h/2,width:w,height:h},
+            style:{fill:'#eeeeee',stroke:'#ffffff',lineWidth:1}},
+          {type:'text',style:{x:c[0],y:c[1],text:'N/A',fill:'#666666',align:'center',verticalAlign:'middle'}}
+        ]};
+      }"))
+  pm_widget_correlacao(list(animation = FALSE,
+    title = list(text = paste0(metodo, " — janelas de treinamento"),
+      subtext = "Todas as janelas da localidade selecionada", textStyle = list(fontSize = 14)),
+    grid = list(top = 72, bottom = 75, left = 12, right = 20, containLabel = TRUE),
+    xAxis = list(type = "category", data = rotulos, splitArea = list(show = TRUE), axisLabel = list(rotate = 20)),
+    yAxis = list(type = "category", data = etiquetas, axisLabel = list(fontSize = 10), inverse = TRUE),
+    visualMap = list(min = -1, max = 1, dimension = 2, seriesIndex = 0, calculable = FALSE,
+      orient = "horizontal", left = "center", bottom = 0,
+      inRange = list(color = c("#b2182b", "#f7f7f7", "#2166ac"))),
+    tooltip = list(trigger = "item", confine = TRUE,
+      formatter = htmlwidgets::JS("function(p){return p.data.tooltip || ''; }")),
+    series = list(list(type = "heatmap", name = metodo, data = pontos[!ausentes],
+      label = list(show = TRUE, formatter = htmlwidgets::JS("function(p){return p.data.rotulo;}")),
+      itemStyle = list(borderColor = "#ffffff", borderWidth = 1)), sem_dados)))
+}
+
 previsoes_multivariada_ui <- function(id) {
   ns <- shiny::NS(id)
 
@@ -159,11 +372,30 @@ previsoes_multivariada_ui <- function(id) {
             "PERÍODO DE TREINAMENTO", choices = character()))
         ),
         shiny::uiOutput(ns("status_indicadores")),
+        shiny::selectInput(ns("par_correlacao"),
+          "VARIÁVEL E DEFASAGEM — GRÁFICOS DE DISPERSÃO", choices = character()),
+        shiny::tags$h4("Pearson"),
         shiny::fluidRow(
-          shiny::column(6, shiny::tags$h4("Correlação de Pearson"),
-            DT::dataTableOutput(ns("tabela_pearson"))),
-          shiny::column(6, shiny::tags$h4("Correlação de Spearman"),
-            DT::dataTableOutput(ns("tabela_spearman")))
+          shiny::column(6, echarts4r::echarts4rOutput(ns("scatter_pearson"), width = "100%", height = "390px")),
+          shiny::column(6, echarts4r::echarts4rOutput(ns("heatmap_pearson"), width = "100%", height = "390px"))
+        ),
+        shiny::tags$h4("Spearman"),
+        shiny::fluidRow(
+          shiny::column(6, echarts4r::echarts4rOutput(ns("scatter_spearman"), width = "100%", height = "390px")),
+          shiny::column(6, echarts4r::echarts4rOutput(ns("heatmap_spearman"), width = "100%", height = "390px"))
+        ),
+        shiny::tags$p(shiny::tags$small(
+          "Dispersões: treinamento e variável selecionados; cada ponto é um mês, com cor por ano. ",
+          "Spearman usa postos (empates pela média). Os mapas de calor comparam todas as janelas ",
+          "da localidade, com escala fixa de −1 a 1; cinza indica N/A. ",
+          "A legenda oculta apenas pontos; os coeficientes continuam referentes à janela completa."
+        )),
+        shiny::tags$details(
+          shiny::tags$summary("Valores numéricos das correlações — treinamento selecionado"),
+          shiny::fluidRow(
+            shiny::column(6, shiny::tags$h4("Correlação de Pearson"), DT::dataTableOutput(ns("tabela_pearson"))),
+            shiny::column(6, shiny::tags$h4("Correlação de Spearman"), DT::dataTableOutput(ns("tabela_spearman")))
+          )
         ),
         shiny::tags$p(shiny::tags$small(
           "Correlações variam de −1 a 1. N/A indica coeficiente não informado ou indefinido. ",
@@ -577,6 +809,10 @@ previsoes_multivariada_server <- function(
       list(correlacoes = pm_ler_indicadores(file.path(pasta, "correlacoes.csv"), "correlacoes"),
         importancia = pm_ler_indicadores(file.path(pasta, "importancia_preditiva.csv"), "importancia"))
     })
+    pares_carregados <- shiny::reactive({
+      input$recarregar
+      pm_ler_pares(file.path(previsoes_dir, "diagnosticos", "correlacoes_pares_mensais.csv"))
+    })
     localidades_indicadores <- shiny::reactive({
       carregado <- arquivos_indicadores()
       locais <- unique(c(carregado$correlacoes$dados$Localidade, carregado$importancia$dados$Localidade))
@@ -627,6 +863,29 @@ previsoes_multivariada_server <- function(
         x[chaves %in% periodo, , drop = FALSE]
       })
     })
+    opcoes_dispersao <- shiny::reactive({
+      unique(indicadores_recorte()$correlacoes[c("Variavel", "Defasagem", "Transformacao")])
+    })
+    par_dispersao <- shiny::reactive({
+      chaves <- pm_chave_par(opcoes_dispersao())
+      atual <- input$par_correlacao
+      if (length(atual) == 1L && !is.na(atual) && atual %in% chaves) atual else head(chaves, 1L)
+    })
+    shiny::observe({
+      opcoes <- opcoes_dispersao()
+      shiny::updateSelectInput(session, "par_correlacao",
+        choices = stats::setNames(pm_chave_par(opcoes), pm_rotulo_par(opcoes)),
+        selected = shiny::isolate(par_dispersao()))
+    })
+    coeficiente_dispersao <- shiny::reactive({
+      dados <- indicadores_recorte()$correlacoes
+      dados[pm_chave_par(dados) %in% par_dispersao(), , drop = FALSE]
+    })
+    estado_dispersao <- shiny::reactive({
+      carregado <- pares_carregados()
+      if (length(carregado$avisos)) return(carregado)
+      pm_selecionar_pares(carregado$dados, coeficiente_dispersao())
+    })
     modelos_importancia <- shiny::reactive({
       pt_modelos[pt_modelos %in% indicadores_recorte()$importancia$Modelo]
     })
@@ -653,7 +912,8 @@ previsoes_multivariada_server <- function(
           "Pearson e Spearman são lidos do arquivo de correlações. Os valores são ",
           "compartilhados entre os algoritmos deste mesmo recorte e representação."
         )),
-        listar_avisos(carregado$correlacoes$avisos, "Avisos das correlações")
+        listar_avisos(carregado$correlacoes$avisos, "Avisos das correlações"),
+        listar_avisos(estado_dispersao()$avisos, "Avisos das dispersões")
       )
     })
     output$status_importancia <- shiny::renderUI({
@@ -685,6 +945,22 @@ previsoes_multivariada_server <- function(
     }
     output$tabela_pearson <- DT::renderDataTable({ tabela_correlacao("Pearson") })
     output$tabela_spearman <- DT::renderDataTable({ tabela_correlacao("Spearman") })
+    output$scatter_pearson <- echarts4r::renderEcharts4r({
+      estado <- estado_dispersao()
+      shiny::validate(shiny::need(!length(estado$avisos), paste(estado$avisos, collapse = " ")))
+      pm_grafico_scatter(estado$dados, coeficiente_dispersao(), "Pearson")
+    })
+    output$heatmap_pearson <- echarts4r::renderEcharts4r({
+      pm_grafico_heatmap(indicadores_localidade()$correlacoes, "Pearson")
+    })
+    output$scatter_spearman <- echarts4r::renderEcharts4r({
+      estado <- estado_dispersao()
+      shiny::validate(shiny::need(!length(estado$avisos), paste(estado$avisos, collapse = " ")))
+      pm_grafico_scatter(estado$dados, coeficiente_dispersao(), "Spearman")
+    })
+    output$heatmap_spearman <- echarts4r::renderEcharts4r({
+      pm_grafico_heatmap(indicadores_localidade()$correlacoes, "Spearman")
+    })
     output$tabela_importancia <- DT::renderDataTable({
       dados <- importancia_selecionada()
       shiny::validate(shiny::need(nrow(dados) > 0L,
