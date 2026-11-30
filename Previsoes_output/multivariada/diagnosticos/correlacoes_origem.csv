@@ -1,0 +1,3 @@
+"Arquivo","MD5","Base","MD5_base","Revisao","Gerado_em","Variaveis","Defasagens","Auxiliar_populacao","MD5_auxiliar"
+"correlacoes.csv","4f200c6fa550afc8d1227e7e72fda520","dados_mensais_multivariados_unificados.csv","fc4903d11d6b598c22b67d692502536c","PEARSON-SPEARMAN-6-ESCOPO","2026-11-25T12:38:08Z","IBCR_PA_DIF1_MENSAL;população_mensal_interpolada;JUROS_AQUISICAO_VEICULOS_PF_AM;ETANOL_HIDRATADO_M3;GASOLINA_C_M3;OLEO_DIESEL_M3","0",NA,NA
+"correlacoes_pares_mensais.csv","4765ff0636f72fcca93bc26e655fb25b","dados_mensais_multivariados_unificados.csv","fc4903d11d6b598c22b67d692502536c","PEARSON-SPEARMAN-6-ESCOPO","2026-11-25T12:38:08Z","IBCR_PA_DIF1_MENSAL;população_mensal_interpolada;JUROS_AQUISICAO_VEICULOS_PF_AM;ETANOL_HIDRATADO_M3;GASOLINA_C_M3;OLEO_DIESEL_M3","0",NA,NA

@@ -1,4 +1,4 @@
-# PEARSON-SPEARMAN-3-PARES-SCATTER — analise exploratoria, fora do Shiny.
+# PEARSON-SPEARMAN-6-ESCOPO — analise exploratoria, fora do Shiny.
 # Executar na raiz do projeto, no R local:
 # source("Previsoes_validacao_temporal_multivariada/pearson_spearman.R",
 #        encoding = "UTF-8")
@@ -12,9 +12,11 @@
 # minimo_pares e limite operacional, nao evidencia de independencia estatistica.
 # =============================================================================
 config_pearson_spearman <- list(
-  entrada = "data/dados_mensais_multivariados_modelagem.csv",
+  entrada = "data/dados_mensais_multivariados_unificados.csv",
   saida = "Previsoes_output/multivariada/diagnosticos/correlacoes.csv",
   saida_pares = "Previsoes_output/multivariada/diagnosticos/correlacoes_pares_mensais.csv",
+  saida_origem = NULL, # NULL: correlacoes_origem.csv na mesma pasta de saida.
+  variaveis = NULL, # NULL: todas as 6; ou c("IBCR_PA_DIF1_MENSAL", "GASOLINA_C_M3").
   localidades = NULL,
   incluir_para = TRUE,
   inicio_treino = as.Date("2016-01-01"),
@@ -23,18 +25,30 @@ config_pearson_spearman <- list(
   minimo_pares = 24L,
   municipios_esperados = 144L,
   # Opcional, afeta apenas a correlacao da POPULACAO ESTADUAL. Ja entregue no
-  # Drive. O CSV7 nao tem o total estadual; nao somar municipios de cobertura
+  # Drive. A fonte municipal nao tem o total estadual; nao somar municipios de cobertura
   # incompleta. Ausencia deste auxiliar => populacao estadual NA, com aviso.
   populacao_estadual = "data/populacao_pa_interpolada_mensal.csv"
 )
 
+# Campo interno, coluna na fonte e representacao JA PRESENTE. Nenhuma nova
+# diferenca, interpolacao ou normalizacao e aplicada por este script.
+# Combustiveis do estudo: etanol hidratado, gasolina C e oleo diesel.
+ps_catalogo_variaveis <- function() {
+  data.frame(Campo = c("ibcr", "pop", "juros", "etanol", "gasolina", "diesel"),
+    Variavel = c("IBCR_PA_DIF1_MENSAL", "população_mensal_interpolada",
+      "JUROS_AQUISICAO_VEICULOS_PF_AM", "ETANOL_HIDRATADO_M3", "GASOLINA_C_M3",
+      "OLEO_DIESEL_M3"),
+    Transformacao = c("diferenca_mensal", "nivel_interpolado", rep("nivel", 4L)),
+    Compartilhada = c(TRUE, FALSE, rep(TRUE, 4L)), stringsAsFactors = FALSE)
+}
+
 # =============================================================================
-# 2. LEITURA E VALIDACOES. check.names=FALSE preserva acentos e cabecalho CSV7.
+# 2. LEITURA E VALIDACOES. check.names=FALSE preserva acentos e os nomes da fonte.
 # =============================================================================
 ps_ler_csv <- function(caminho, colunas) {
   if (!file.exists(caminho)) stop("Arquivo necessario: ", caminho)
   x <- utils::read.csv(caminho, colClasses = "character", check.names = FALSE,
-    fileEncoding = "UTF-8-BOM", na.strings = c("", "NA", "NaN", "NULL"))
+    encoding = "UTF-8", na.strings = c("", "NA", "NaN", "NULL"))
   names(x) <- trimws(sub("^\ufeff", "", names(x)))
   if (!nrow(x)) stop("CSV sem registros: ", caminho, call. = FALSE)
   if (anyDuplicated(names(x))) {
@@ -48,14 +62,16 @@ ps_ler_csv <- function(caminho, colunas) {
     stop("Colunas ausentes em ", caminho, ": ", paste(faltantes, collapse = ", "),
       ".\nColunas encontradas: ", paste(names(x), collapse = ", "), ".",
       if (anterior) paste0("\nEste arquivo contem a base anterior em nivel, sem o IBCR diferenciado ",
-        "e a populacao mensal interpolada. Substitua pela versao de SETE colunas entregue no Drive, ",
-        "dados_mensais_multivariados_modelagem.csv. Mudar apenas o nome do arquivo nao transforma os dados."),
+        "e a populacao mensal interpolada. Use dados_mensais_multivariados_unificados.csv, ",
+        "sem categorias. Mudar apenas o nome do arquivo nao transforma os dados."),
       call. = FALSE)
   }
   x
 }
 
 ps_numero <- function(x, nome, obrigatorio = FALSE, inteiro = FALSE) {
+  x <- trimws(x)
+  x[x %in% c("", "NA", "NaN", "NULL")] <- NA_character_
   v <- suppressWarnings(as.numeric(x))
   if (any(!is.na(x) & !is.finite(v)) || (obrigatorio && anyNA(v)) ||
       (inteiro && any(v != floor(v), na.rm = TRUE))) stop("Numero invalido em ", nome)
@@ -87,7 +103,8 @@ ps_somar <- function(x) {
 }
 
 ps_validar_config <- function(config) {
-  for (campo in c("entrada", "saida", "saida_pares")) {
+  if (is.null(config$saida_origem)) config$saida_origem <- file.path(dirname(config$saida), "correlacoes_origem.csv")
+  for (campo in c("entrada", "saida", "saida_pares", "saida_origem")) {
     if (!is.character(config[[campo]]) || length(config[[campo]]) != 1L ||
         is.na(config[[campo]]) || !nzchar(trimws(config[[campo]]))) stop("Caminho invalido em ", campo)
   }
@@ -116,48 +133,55 @@ ps_validar_config <- function(config) {
   config$inicio_treino <- inicio
   config$fins_treino <- sort(fins)
   config$defasagens <- sort(unique(as.integer(config$defasagens)))
+  catalogo <- ps_catalogo_variaveis()
+  if (is.null(config$variaveis)) config$variaveis <- catalogo$Variavel
+  if (!is.character(config$variaveis) || !length(config$variaveis) ||
+      anyNA(config$variaveis) || anyDuplicated(config$variaveis) ||
+      any(!config$variaveis %in% catalogo$Variavel)) stop("Lista de variaveis invalida; consulte ps_catalogo_variaveis().")
   config
 }
 
 # =============================================================================
-# 3. MUNICIPIO/MES. Somar so veiculos entre categorias. Populacao e IBCR sao
-#    covariaveis repetidas, e precisam concordar nas linhas do mesmo mes.
-#    Zero explicito e valido. NA observado no alvo propaga para o total mensal.
+# 3. MUNICIPIO/MES. A fonte ja esta agregada. Nao somar novamente os veiculos.
+#    IBCR/ANP estaduais e juros nacionais devem concordar entre municipios no
+#    mesmo mes. A populacao e municipal. Preservar zeros, NA e lacunas.
 # =============================================================================
 ps_preparar_mensais <- function(config) {
-  nomes <- c("Local", "Ano", "mes", "tipo_veiculo", "qtd_veiculo",
-    "IBCR_PA_DIF1_MENSAL", "população_mensal_interpolada")
+  catalogo <- ps_catalogo_variaveis()
+  catalogo <- catalogo[match(config$variaveis, catalogo$Variavel), , drop = FALSE]
+  nomes <- c("LOCAL", "ANO", "MES", "QTD_VEICULO", catalogo$Variavel)
   x <- ps_ler_csv(config$entrada, nomes)
-  x$Local <- trimws(x$Local)
-  if (anyNA(x$Local) || any(!nzchar(x$Local)) || anyNA(x$tipo_veiculo) ||
-      any(!nzchar(trimws(x$tipo_veiculo)))) stop("Localidade ou categoria sem identificacao.")
+  x$Local <- trimws(x$LOCAL)
+  if (anyNA(x$Local) || any(!nzchar(x$Local))) stop("Localidade sem identificacao.")
   chaves <- ps_chave_local(x$Local)
   if (anyNA(chaves) || any(!nzchar(chaves))) stop("Localidade invalida.")
   cadastro <- unique(data.frame(chave = chaves, nome = x$Local, stringsAsFactors = FALSE))
   if (anyDuplicated(cadastro$chave)) stop("Grafias diferentes para a mesma localidade; revisar a fonte.")
-  if (any(cadastro$chave %in% c("PARA", "PARAGERAL"))) stop("A fonte CSV7 deve conter municipios, sem total estadual duplicado.")
-  ano <- ps_numero(x$Ano, "Ano", TRUE, TRUE)
-  mes <- ps_numero(x$mes, "mes", TRUE, TRUE)
+  if (any(cadastro$chave %in% c("PARA", "PARAGERAL"))) stop("A fonte deve conter municipios, sem total estadual duplicado.")
+  ano <- ps_numero(x$ANO, "ANO", TRUE, TRUE)
+  mes <- ps_numero(x$MES, "MES", TRUE, TRUE)
   if (any(ano < 1 | ano > 9999 | mes < 1 | mes > 12)) stop("Ano/mes fora do intervalo.")
   x$Data <- ps_data(sprintf("%04d-%02d-01", as.integer(ano), as.integer(mes)))
-  duplicada <- data.frame(local = chaves, data = x$Data, tipo = trimws(x$tipo_veiculo))
-  if (anyDuplicated(duplicada)) stop("Duplicata municipio/mes/tipo; entrada nao sera somada duas vezes.")
-  x$y <- ps_numero(x$qtd_veiculo, "qtd_veiculo")
-  x$ibcr <- ps_numero(x$IBCR_PA_DIF1_MENSAL, "IBCR_PA_DIF1_MENSAL")
-  x$pop <- ps_numero(x[["população_mensal_interpolada"]], "populacao interpolada")
+  if (anyDuplicated(data.frame(local = chaves, data = x$Data))) stop("Duplicata municipio/mes na fonte simplificada.")
+  x$y <- ps_numero(x$QTD_VEICULO, "QTD_VEICULO", inteiro = TRUE)
+  if (any(x$y < 0, na.rm = TRUE)) stop("Quantidade de veiculos negativa.")
+  x$pop <- NA_real_
+  for (j in seq_len(nrow(catalogo))) {
+    x[[catalogo$Campo[j]]] <- ps_numero(x[[catalogo$Variavel[j]]], catalogo$Variavel[j])
+  }
+  if (any(x$pop < 0, na.rm = TRUE)) stop("Populacao municipal negativa.")
   # Apenas o intervalo necessario entra nas agregacoes e estatisticas.
   x <- x[x$Data >= config$inicio_treino & x$Data <= max(config$fins_treino), , drop = FALSE]
   if (!nrow(x)) stop("Nenhuma observacao nas janelas configuradas.")
   por_mes <- split(seq_len(nrow(x)), as.character(x$Data))
-  ibcr <- data.frame(Data = as.Date(names(por_mes)), ibcr = vapply(por_mes,
-    function(i) ps_unico(x$ibcr[i], paste("IBCR estadual", x$Data[i[1L]])), numeric(1)))
-  grupos <- split(seq_len(nrow(x)), paste(x$Local, x$Data, sep = "|"))
-  mensal <- do.call(rbind, lapply(grupos, function(i) data.frame(
-    Localidade = x$Local[i[1L]], Data = x$Data[i[1L]], y = ps_somar(x$y[i]),
-    pop = ps_unico(x$pop[i], paste("populacao municipal", x$Local[i[1L]], x$Data[i[1L]])),
-    stringsAsFactors = FALSE)))
+  ibcr <- data.frame(Data = as.Date(names(por_mes)))
+  for (campo in catalogo$Campo[catalogo$Compartilhada]) {
+    ibcr[[campo]] <- vapply(por_mes, function(i) ps_unico(x[[campo]][i],
+      paste(campo, "compartilhado", x$Data[i[1L]])), numeric(1))
+  }
+  mensal <- data.frame(Localidade = x$Local, Data = x$Data, y = x$y, pop = x$pop)
   rownames(mensal) <- NULL
-  list(municipios = mensal, ibcr = ibcr, cadastro = cadastro)
+  list(municipios = mensal, ibcr = ibcr, cadastro = cadastro, catalogo = catalogo)
 }
 
 # =============================================================================
@@ -174,6 +198,7 @@ ps_preparar_para <- function(dados, config) {
     "/", config$municipios_esperados, " municipios. Mes ausente nao foi imputado como zero.")
   if (any(cobertura > config$municipios_esperados)) stop("Cobertura excede municipios_esperados.")
   arquivo <- config$populacao_estadual
+  if (!"pop" %in% dados$catalogo$Campo) return(para)
   if (is.null(arquivo) || !file.exists(arquivo)) {
     message("PARA: populacao estadual NA. Para calcula-la, disponibilize data/populacao_pa_interpolada_mensal.csv.")
   } else {
@@ -199,7 +224,9 @@ ps_janela <- function(mensal, ibcr, inicio, fim) {
   i <- match(calendario$Data, mensal$Data)
   calendario$y <- mensal$y[i]
   calendario$pop <- mensal$pop[i]
-  calendario$ibcr <- ibcr$ibcr[match(calendario$Data, ibcr$Data)]
+  for (campo in setdiff(names(ibcr), "Data")) {
+    calendario[[campo]] <- ibcr[[campo]][match(calendario$Data, ibcr$Data)]
+  }
   calendario
 }
 
@@ -232,14 +259,16 @@ ps_correlacao <- function(y, x, defasagem, minimo_pares) {
 # 6. EXPORTACAO: correlacoes conserva o contrato de nove colunas. O segundo CSV
 #    adiciona pares, datas e postos para os scatters. Preparar ambos antes de
 #    substituir as saidas, com rollback se alguma copia falhar no Windows.
+#    O terceiro CSV registra a fonte e os MD5 dos dois diagnosticos do conjunto.
 # =============================================================================
 ps_gravar <- function(resultado, pares, config) {
-  arquivos <- c(config$saida, config$saida_pares)
+  arquivos <- c(config$saida, config$saida_pares, config$saida_origem)
   destinos <- vapply(arquivos, function(arquivo) {
     dir.create(dirname(arquivo), recursive = TRUE, showWarnings = FALSE)
     file.path(normalizePath(dirname(arquivo), winslash = "/"), basename(arquivo))
   }, character(1))
   if (anyDuplicated(tolower(destinos))) stop("Configure saida e saida_pares distintas.")
+  if (anyDuplicated(basename(destinos))) stop("Configure nomes de saida distintos.")
   fontes <- c(config$entrada, config$populacao_estadual)
   fontes <- fontes[file.exists(fontes)]
   if (any(tolower(destinos) %in% tolower(normalizePath(fontes, winslash = "/")))) stop("Saida substituiria uma fonte.")
@@ -248,8 +277,28 @@ ps_gravar <- function(resultado, pares, config) {
   limpar_backups <- TRUE
   on.exit({ unlink(temporarios); if (limpar_backups) unlink(backups) }, add = TRUE)
   tabelas <- list(resultado, pares)
-  for (i in seq_along(destinos)) utils::write.table(tabelas[[i]], temporarios[i],
+  for (i in seq_along(tabelas)) utils::write.table(tabelas[[i]], temporarios[i],
     sep = ",", dec = ".", quote = TRUE, row.names = FALSE, na = "NA", fileEncoding = "UTF-8")
+  md5_base <- unname(tools::md5sum(config$entrada))
+  if (!is.null(config$md5_entrada) && !identical(md5_base, config$md5_entrada)) {
+    stop("A fonte mudou durante o calculo; nenhum diagnostico foi substituido.")
+  }
+  md5_aux <- if (!is.null(config$populacao_estadual) && file.exists(config$populacao_estadual) &&
+      "população_mensal_interpolada" %in% config$variaveis)
+    unname(tools::md5sum(config$populacao_estadual)) else NA_character_
+  if (!is.null(config$md5_populacao) && !identical(md5_aux, config$md5_populacao)) {
+    stop("A fonte de populacao estadual mudou durante o calculo.")
+  }
+  origem <- data.frame(Arquivo = basename(destinos[1:2]),
+    MD5 = unname(tools::md5sum(temporarios[1:2])), Base = basename(config$entrada),
+    MD5_base = md5_base, Revisao = "PEARSON-SPEARMAN-6-ESCOPO",
+    Gerado_em = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC"),
+    Variaveis = paste(config$variaveis, collapse = ";"),
+    Defasagens = paste(config$defasagens, collapse = ";"),
+    Auxiliar_populacao = if (!is.na(md5_aux)) basename(config$populacao_estadual) else NA_character_,
+    MD5_auxiliar = md5_aux, stringsAsFactors = FALSE)
+  utils::write.table(origem, temporarios[3L], sep = ",", dec = ".", quote = TRUE,
+    row.names = FALSE, na = "NA", fileEncoding = "UTF-8")
   existia <- file.exists(destinos)
   for (i in which(existia)) if (!file.copy(destinos[i], backups[i])) stop("Falha ao preservar CSV anterior.")
   for (i in seq_along(destinos)) {
@@ -263,6 +312,7 @@ ps_gravar <- function(resultado, pares, config) {
       stop("Falha ao gravar o conjunto de CSVs: ", destinos[i])
     }
   }
+  tabelas[[3L]] <- origem
   for (i in seq_along(arquivos)) message("CSV gravado: ", arquivos[i], " (", nrow(tabelas[[i]]), " linhas).")
 }
 
@@ -274,6 +324,12 @@ executar_pearson_spearman <- function(config = config_pearson_spearman) {
   op <- options(OutDec = ".")
   on.exit(options(op), add = TRUE)
   config <- ps_validar_config(config)
+  if (!file.exists(config$entrada)) stop("Arquivo necessario: ", config$entrada)
+  config$md5_entrada <- unname(tools::md5sum(config$entrada))
+  if (!is.null(config$populacao_estadual) && file.exists(config$populacao_estadual) &&
+      "população_mensal_interpolada" %in% config$variaveis) {
+    config$md5_populacao <- unname(tools::md5sum(config$populacao_estadual))
+  }
   dados <- ps_preparar_mensais(config)
   nomes <- sort(dados$cadastro$nome)
   if (config$incluir_para) nomes <- c("PARÁ (Geral)", nomes)
@@ -291,18 +347,19 @@ executar_pearson_spearman <- function(config = config_pearson_spearman) {
   for (nome in nomes) {
     estadual <- nome == "PARÁ (Geral)"
     mensal <- if (estadual) estado else dados$municipios[dados$municipios$Localidade == nome, , drop = FALSE]
-    variaveis <- c(ibcr = "IBCR_PA_DIF1_MENSAL", pop = if (estadual)
-      "POPULACAO_PA_MENSAL_INTERPOLADA" else "população_mensal_interpolada")
+    catalogo <- dados$catalogo
+    if (estadual) catalogo$Variavel[catalogo$Campo == "pop"] <- "POPULACAO_PA_MENSAL_INTERPOLADA"
     for (j in seq_along(config$fins_treino)) {
       fim <- config$fins_treino[j]
       janela <- ps_janela(mensal, dados$ibcr, config$inicio_treino, fim)
-      for (campo in names(variaveis)) for (lag in config$defasagens) {
+      for (v in seq_len(nrow(catalogo))) for (lag in config$defasagens) {
+        campo <- catalogo$Campo[v]
         calculo <- ps_correlacao(janela$y, janela[[campo]], lag, config$minimo_pares)
         contador <- contador + 1L
         resultado[[contador]] <- data.frame(Localidade = nome,
           Inicio_treino = format(config$inicio_treino, "%Y-%m-%d"), Fim_treino = format(fim, "%Y-%m-%d"),
-          Variavel = unname(variaveis[campo]), Defasagem = lag,
-          Transformacao = if (campo == "ibcr") "diferenca_mensal" else "nivel_interpolado",
+          Variavel = catalogo$Variavel[v], Defasagem = lag,
+          Transformacao = catalogo$Transformacao[v],
           N_pares = calculo$N_pares, Pearson = calculo$Pearson, Spearman = calculo$Spearman, stringsAsFactors = FALSE)
         if (calculo$N_pares > 0L) {
           meta <- resultado[[contador]][rep(1L, calculo$N_pares), 1:6, drop = FALSE]
@@ -313,7 +370,7 @@ executar_pearson_spearman <- function(config = config_pearson_spearman) {
             Posto_Veiculos = calculo$posto_y, Posto_Variavel = calculo$posto_x,
             stringsAsFactors = FALSE)
         }
-        if (nzchar(calculo$motivo)) message(nome, " | ate ", fim, " | ", variaveis[campo],
+        if (nzchar(calculo$motivo)) message(nome, " | ate ", fim, " | ", catalogo$Variavel[v],
           " | lag ", lag, ": NA (", calculo$motivo, "; ", calculo$N_pares, " pares).")
       }
     }
