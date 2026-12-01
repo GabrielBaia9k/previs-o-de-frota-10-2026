@@ -1,8 +1,8 @@
-# VALIDACAO-GRU-GLOBAL-1-PSOCK-ORIGENS-CAUSAL
+# VALIDACAO-GRU-GLOBAL-2-PSOCK-ORIGENS-CAUSAL
 # Executar SOMENTE no R local, com a raiz do projeto como diretorio:
 # source("previsoes_validacao_temporal/validar_gru.r", encoding = "UTF-8")
 # Copiar juntos este controlador, config_validacao_temporal.r e o produtor
-# Previsoes_pre_compilacao/pre_compilar_GRU_global.r, revisao causal global1.
+# Previsoes_pre_compilacao/pre_compilar_GRU_global.r, revisao global 1 ou 2.
 # UMA rede global por origem; a unidade da fila PSOCK e a origem, nao municipio.
 # processos=6 e teto: as cinco origens usam ate cinco workers, uma thread cada.
 # paralelo=FALSE usa um unico worker PSOCK novo, sem TensorFlow na sessao PAI.
@@ -30,7 +30,8 @@ vlg_carregar_produtor <- function(caminho) {
     is.symbol(x[[2L]]), expressoes)
   definicoes <- stats::setNames(lapply(atribuicoes, function(x) x[[3L]]),
     vapply(atribuicoes, function(x) as.character(x[[2L]]), character(1L)))
-  revisao <- "GRU-GLOBAL-1-CAUSAL-VALIDACAO"
+  revisoes <- c("GRU-GLOBAL-1-CAUSAL-VALIDACAO", "GRU-GLOBAL-2-MULTIVARIADO")
+  revisao <- definicoes[["gru_versao"]]
   obrigatorias <- c("ler_mensal_gru", "gru_periodos", "gru_localidades",
     "resolver_python_gru", "criar_cluster_gru", "calcular_origem_gru",
     "compor_csv_gru", "gravar_csv_gru", "executar_gru_global")
@@ -43,9 +44,9 @@ vlg_carregar_produtor <- function(caminho) {
   config_ast <- definicoes[["config_gru_global"]]
   possui_config <- is.call(config_ast) && identical(config_ast[[1L]], as.name("list")) &&
     all(c("salvar_historicos", "threads_treino") %in% names(as.list(config_ast)))
-  if (!identical(definicoes[["gru_versao"]], revisao) || !all(funcoes) ||
-      !possui_guarda || !possui_config) {
-    stop("Substitua ", caminho, " pela revisao ", revisao,
+  if (!is.character(revisao) || length(revisao) != 1L || !revisao %in% revisoes ||
+      !all(funcoes) || !possui_guarda || !possui_config) {
+    stop("Substitua ", caminho, " por uma revisao compativel (", paste(revisoes, collapse = ", "), ")",
       " e atualize os tres scripts GRU juntos. Produtor sem interface causal global/controle de historicos; ",
       "nenhum script do produtor foi executado.", call. = FALSE)
   }

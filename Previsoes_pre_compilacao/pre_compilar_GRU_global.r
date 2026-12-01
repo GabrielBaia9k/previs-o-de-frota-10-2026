@@ -1,13 +1,13 @@
 # ==============================================================================
-# pre_compilar_GRU_global.r | GRU-GLOBAL-1-CAUSAL-VALIDACAO
-# Base: GitHub publicacao-codigo,31e3667bc0f291db3c4ae0e2ff811d4712aa67f1.
+# pre_compilar_GRU_global.r | GRU-GLOBAL-2-MULTIVARIADO
+# Base: GitHub publicacao-codigo, 082d0c68c811598a97ca65ced1ce48c5527041e8.
 # Executar SOMENTE no Windows/VS Code, na raiz do projeto:
 # source("Previsoes_pre_compilacao/pre_compilar_GRU_global.r", encoding="UTF-8")
 # Dependencias locais: keras3,tensorflow,reticulate. Instalar separadamente:
 # install.packages(c("keras3","tensorflow","reticulate"), repos="http://cran.rstudio.com/")
 # Nao instala ambientes Python/pacotes e nao utiliza GPU nesta revisao.
 #
-# Uma unica rede global por origem, com identidade one-hot da localidade.
+# Uma rede global por origem e variante, com identidade one-hot da localidade.
 # T=a+b*t+c*t^2; S(m)=media(y/T no mes); z=(y/(T*S)-mu)/sigma.
 # T,S,mu,sigma e pesos usam somente treino interno. Validacao interna e
 # diagnostico de um passo; teste externo e recursivo, sem Real do teste.
@@ -20,7 +20,7 @@
 # ==============================================================================
 
 # ---- 1. CONFIGURACAO E CONTRATO DE IMPORTACAO SEGURA --------------------------
-gru_versao <- "GRU-GLOBAL-1-CAUSAL-VALIDACAO"
+gru_versao <- "GRU-GLOBAL-2-MULTIVARIADO"
 config_gru_global <- list(
   entrada = "data/veiculos_por_mes_municipio.csv",
   saida = "Previsoes_output/previsoes_gru_global_pre_comp.csv",
@@ -297,20 +297,28 @@ preparar_localidade_gru <- function(serie, calendario, fim_ajuste, config) {
 # ---- 7. POPULACAO E TENSORES GLOBAIS [AMOSTRA,TEMPO,ATRIBUTO] -----------------
 # N teorico=meses externos-lookback; ultimos N-floor((1-fracao)*N) alvos
 # definem um unico corte interno para TODOS os municipios e para o estado.
-preparar_treino_global_gru <- function(treino_mensal, config) {
+gru_corte_interno <- function(calendario, config) {
+  l <- as.integer(config$lookback)
+  N <- length(calendario) - l
+  if (N < 2L) stop("Calendario externo insuficiente para lookback e validacao interna.")
+  n_ajuste <- as.integer(floor((1 - config$fracao_validacao) * N))
+  n_validacao <- N - n_ajuste
+  if (n_ajuste < config$minimo_treino || n_validacao < 1L) stop("Calendario sem janelas teoricas suficientes.")
+  fim_ajuste <- l + n_ajuste
+  list(fim_ajuste = calendario[fim_ajuste], inicio_validacao = calendario[fim_ajuste + 1L],
+    n_amostras_teoricas = N, n_validacao_teoricas = n_validacao)
+}
+
+# 7.1. Fixar as identidades e as janelas do alvo antes de montar qualquer rede.
+preparar_amostras_globais_gru <- function(treino_mensal, config) {
   gru_validar_config(config)
   treino_mensal <- gru_validar_mensal(treino_mensal)
   if (any(treino_mensal$Data < config$inicio_treino | treino_mensal$Data > config$fim_treino)) {
     stop("O calculo global recebe SOMENTE o treino externo; quantidades do teste sao proibidas.")
   }
   calendario <- seq(config$inicio_treino, as.Date(format(config$fim_treino, "%Y-%m-01")), by = "month")
-  n <- length(calendario); l <- as.integer(config$lookback)
-  N <- n - l
-  if (N < 2L) stop("Calendario externo insuficiente para lookback e validacao interna.")
-  n_ajuste <- as.integer(floor((1 - config$fracao_validacao) * N))
-  n_validacao <- N - n_ajuste
-  if (n_ajuste < config$minimo_treino || n_validacao < 1L) stop("Calendario sem janelas teoricas suficientes.")
-  fim_ajuste <- l + n_ajuste
+  corte_interno <- gru_corte_interno(calendario, config)
+  fim_ajuste <- match(corte_interno$fim_ajuste, calendario)
   # So nomes/valores do treino participam da elegibilidade; localidades de
   # saida NAO entram neste bloco e nao mudam a rede nem os indicadores.
   disponiveis <- unique(treino_mensal$Localidade)
@@ -325,6 +333,7 @@ preparar_treino_global_gru <- function(treino_mensal, config) {
     })
     if (!is.null(meta)) {
       meta$localidade <- localidade
+      meta$local_index <- length(metadados) + 1L
       metadados[[localidade]] <- meta
       if (!length(meta$indices_validacao)) {
         aviso <- paste0(localidade, ": contribui ao ajuste, sem janelas validas na validacao interna.")
@@ -333,40 +342,90 @@ preparar_treino_global_gru <- function(treino_mensal, config) {
     }
   }
   if (!length(metadados)) stop("Nenhuma identidade elegivel para o treino global.")
-  K <- length(metadados); features <- 13L + K
-  nt <- sum(vapply(metadados, function(m) length(m$indices_treino), integer(1L)))
-  nv <- sum(vapply(metadados, function(m) length(m$indices_validacao), integer(1L)))
-  if (!nv) stop("Conjunto global sem amostras de validacao interna.")
+  if (!any(lengths(lapply(metadados, `[[`, "indices_validacao")) > 0L)) {
+    stop("Conjunto global sem amostras de validacao interna.")
+  }
+  gru_log(config, "populacao", paste(names(metadados), collapse = ", "))
+  list(metadados = metadados, localidades_treino = names(metadados),
+    calendario = calendario, corte_interno = corte_interno, avisos = avisos)
+}
+
+# 7.2. Uma escala por covariavel, nos meses DISTINTOS das janelas de ajuste.
+# A trajetoria do corte interno alimenta ajuste e validacao. A do corte
+# externo alimenta a recursao, com a mesma media e desvio ja estimados.
+preparar_covariavel_gru <- function(amostras, trajetorias, datas_teste, config) {
+  alinhar <- function(trajetoria, datas) {
+    if (!is.list(trajetoria) || !inherits(trajetoria$Data, "Date") ||
+        anyNA(trajetoria$Data) || anyDuplicated(trajetoria$Data) ||
+        !is.numeric(trajetoria$Valor) || length(trajetoria$Valor) != length(trajetoria$Data)) {
+      stop("Trajetoria da covariavel sem datas/valores mensais validos.")
+    }
+    trajetoria$Valor[match(datas, trajetoria$Data)]
+  }
+  l <- as.integer(config$lookback)
+  meses_usados <- function(campo) {
+    alvos <- unique(unlist(lapply(amostras$metadados, `[[`, campo), use.names = FALSE))
+    sort(unique(unlist(lapply(alvos, function(t) seq.int(t - l + 1L, t)), use.names = FALSE)))
+  }
+  ajuste <- meses_usados("indices_treino")
+  validacao <- meses_usados("indices_validacao")
+  interna <- alinhar(trajetorias$interna, amostras$calendario)
+  externa <- alinhar(trajetorias$externa, c(tail(amostras$calendario, l)[-1L], datas_teste))
+  if (any(!is.finite(interna[c(ajuste, validacao)])) || any(!is.finite(externa))) {
+    stop("Covariavel indisponivel em meses exigidos pelo treino, validacao interna ou recursao.")
+  }
+  media <- mean(interna[ajuste]); desvio <- stats::sd(interna[ajuste])
+  if (!is.finite(media) || !is.finite(desvio) || desvio < 1e-10) {
+    stop("Covariavel sem variacao valida no ajuste interno.")
+  }
+  list(interna = (interna - media) / desvio, externa = (externa - media) / desvio,
+    media = media, desvio = desvio)
+}
+
+# 7.3. Montar somente os tensores da variante em execucao.
+# Referencia: residuo + 12 meses + K identidades. Variante: + 1 covariavel.
+montar_tensores_gru <- function(amostras, config, covariavel = NULL) {
+  metadados <- amostras$metadados
+  l <- as.integer(config$lookback); K <- length(metadados)
+  features <- 13L + K + as.integer(!is.null(covariavel))
+  nt <- sum(lengths(lapply(metadados, `[[`, "indices_treino")))
+  nv <- sum(lengths(lapply(metadados, `[[`, "indices_validacao")))
   estimativa <- (as.double(nt + nv) * l * features + nt + nv) * 8 / 1024^2
   gru_log(config, "tensores", K, " identidades; treino[", nt, ",", l, ",", features,
     "]; validacao[", nv, ",", l, ",", features, "]; arrays R ~", round(estimativa, 1L),
     " MiB, sem incluir copias TensorFlow. Reduza processos se necessario.")
-  gru_log(config, "populacao", paste(names(metadados), collapse = ", "))
   x_treino <- array(NA_real_, dim = c(nt, l, features)); y_treino <- numeric(nt)
   x_validacao <- array(NA_real_, dim = c(nv, l, features)); y_validacao <- numeric(nv)
+  n <- length(amostras$calendario)
+  meses <- diag(12L)[as.integer(format(amostras$calendario, "%m")), , drop = FALSE]
+  # Cada linha recebe a covariavel do mes seguinte. A ultima linha da
+  # janela de residuos para prever t carrega a covariavel projetada de t.
+  proxima <- if (!is.null(covariavel)) c(covariavel[-1L], NA_real_)
   it <- 0L; iv <- 0L
   for (k in seq_along(metadados)) {
-    meta <- metadados[[k]]; meta$local_index <- k
-    identidade <- matrix(0, nrow = l, ncol = K); identidade[, k] <- 1
-    meses <- as.integer(format(meta$datas_historico, "%m"))
+    meta <- metadados[[k]]
+    identidade <- matrix(0, nrow = n, ncol = K); identidade[, k] <- 1
+    atributos <- cbind(meta$residual_norm, meses, identidade, proxima)
     for (i in meta$indices_treino) {
       janela <- seq.int(i - l, i - 1L); it <- it + 1L
-      x_treino[it, , ] <- cbind(meta$residual_norm[janela], diag(12L)[meses[janela], , drop = FALSE], identidade)
+      x_treino[it, , ] <- atributos[janela, , drop = FALSE]
       y_treino[it] <- meta$residual_norm[i]
     }
     for (i in meta$indices_validacao) {
       janela <- seq.int(i - l, i - 1L); iv <- iv + 1L
-      x_validacao[iv, , ] <- cbind(meta$residual_norm[janela], diag(12L)[meses[janela], , drop = FALSE], identidade)
+      x_validacao[iv, , ] <- atributos[janela, , drop = FALSE]
       y_validacao[iv] <- meta$residual_norm[i]
     }
-    metadados[[k]] <- meta
   }
   if (any(!is.finite(x_treino)) || any(!is.finite(y_treino)) ||
       any(!is.finite(x_validacao)) || any(!is.finite(y_validacao))) stop("Tensores GRU nao finitos.")
   list(x_treino = x_treino, y_treino = y_treino, x_validacao = x_validacao, y_validacao = y_validacao,
-    metadados = metadados, localidades_treino = names(metadados), n_features = features,
-    corte_interno = list(fim_ajuste = calendario[fim_ajuste], inicio_validacao = calendario[fim_ajuste + 1L],
-      n_amostras_teoricas = N, n_validacao_teoricas = n_validacao), avisos = avisos)
+    metadados = metadados, localidades_treino = amostras$localidades_treino, n_features = features,
+    corte_interno = amostras$corte_interno, avisos = amostras$avisos)
+}
+
+preparar_treino_global_gru <- function(treino_mensal, config) {
+  montar_tensores_gru(preparar_amostras_globais_gru(treino_mensal, config), config)
 }
 
 # ---- 8. BACKEND CPU: SOMENTE EM PROCESSO DEDICADO E ANTES DE TF/KERAS ---------
@@ -432,18 +491,26 @@ ajustar_gru <- function(preparado, config) {
 
 # ---- 9. RECURSAO CONTINUA POR LOCALIDADE DA MESMA REDE GLOBAL ----------------
 prever_recursivo_gru <- function(modelo, meta, datas, n_features, n_localidades, config,
-    preditor = function(modelo, x) as.numeric(keras3::predict_on_batch(modelo, x = x))) {
+    preditor = function(modelo, x) as.numeric(keras3::predict_on_batch(modelo, x = x)),
+    covariavel = NULL) {
   l <- as.integer(config$lookback)
   esperadas <- seq(tail(meta$datas_historico, 1L), by = "month", length.out = length(datas) + 1L)[-1L]
   if (!inherits(datas, "Date") || anyNA(datas) || !identical(as.numeric(datas), as.numeric(esperadas))) {
     stop("Recursao deve iniciar no mes seguinte ao corte externo e seguir sem interrupcoes.")
   }
   if (length(meta$residual_norm) < l || any(!is.finite(tail(meta$residual_norm, l)))) stop("Contexto final incompleto; sem imputacao.")
-  if (n_features != 13L + n_localidades || meta$local_index < 1L || meta$local_index > n_localidades) stop("Identidade/dimensoes GRU inconsistentes.")
+  if (n_features != 13L + n_localidades + as.integer(!is.null(covariavel)) ||
+      meta$local_index < 1L || meta$local_index > n_localidades) stop("Identidade/dimensoes GRU inconsistentes.")
   id <- numeric(n_localidades); id[meta$local_index] <- 1
   id_matriz <- matrix(rep(id, each = l), nrow = l)
   meses <- as.integer(format(tail(meta$datas_historico, l), "%m"))
   sequencia <- cbind(tail(meta$residual_norm, l), diag(12L)[meses, , drop = FALSE], id_matriz)
+  if (!is.null(covariavel)) {
+    if (length(covariavel) != l - 1L + length(datas) || any(!is.finite(covariavel))) {
+      stop("Covariavel sem os meses do contexto e do horizonte da recursao.")
+    }
+    sequencia <- cbind(sequencia, covariavel[seq_len(l)])
+  }
   preparo <- meta$preparacao; t_index <- length(meta$datas_historico) + seq_along(datas)
   co <- preparo$coef_tendencia
   tendencia <- as.numeric(co[1L] + co[2L] * t_index + co[3L] * t_index^2)
@@ -456,67 +523,56 @@ prever_recursivo_gru <- function(modelo, meta, datas, n_features, n_localidades,
     z <- preditor(modelo, x)
     if (length(z) != 1L || !is.finite(z)) stop("Saida GRU nao finita no horizonte ", i, ".")
     previstos[i] <- tendencia[i] * fatores[i] * (preparo$media_res + preparo$desvio_res * z)
-    # Somente z PREVISTO e indicadores conhecidos; nenhum Real do teste.
-    nova <- c(z, diag(12L)[as.integer(format(datas[i], "%m")), ], id)
-    sequencia <- rbind(sequencia[-1L, , drop = FALSE], nova)
+    if (i < length(datas)) {
+      # Real do teste fica no pai. Avancar com z previsto e, na variante,
+      # com a covariavel projetada do proximo mes-alvo.
+      nova <- c(z, diag(12L)[as.integer(format(datas[i], "%m")), ], id)
+      if (!is.null(covariavel)) nova <- c(nova, covariavel[l + i])
+      sequencia <- rbind(sequencia[-1L, , drop = FALSE], nova)
+    }
   }
   if (any(!is.finite(previstos))) stop("Previsao GRU reconstruida nao finita.")
   previstos # Sem log, truncamento ou coeficiente de crescimento imposto.
 }
 
-# ---- 10. CALCULO DE UMA ORIGEM: SEM LEITURA/GRAVACAO E SEM CLUSTER ANINHADO ----
-calcular_origem_gru <- function(config, treino_mensal) {
-  inicio <- proc.time()[["elapsed"]]
-  config <- utils::modifyList(config_gru_global, config, keep.null = TRUE)
-  gru_validar_config(config)
-  treino_mensal <- gru_validar_mensal(treino_mensal)
-  # Conferir antes de carregar backend; rejeitar a passagem acidental do teste.
-  if (any(treino_mensal$Data < config$inicio_treino | treino_mensal$Data > config$fim_treino)) stop("Calculo GRU recebeu valores fora do treino externo.")
-  opcoes <- options(OutDec = ".")
-  on.exit(options(opcoes), add = TRUE)
-  preparado <- NULL; ajuste <- NULL; previsoes <- NULL
+# ---- 10. AJUSTE E RECURSAO: UMA REDE GLOBAL POR VEZ NO WORKER -----------------
+ajustar_prever_gru <- function(config, amostras, saidas, datas, variavel,
+    covariavel = NULL) {
+  preparado <- NULL; ajuste <- NULL
   on.exit({
     ajuste <- NULL; preparado <- NULL
     limpar_sessao_gru()
   }, add = TRUE)
-  preparado <- preparar_treino_global_gru(treino_mensal[c("Localidade", "Data", "Real")], config)
-  selecionadas <- gru_localidades(treino_mensal, config$localidades)
-  estado_solicitado <- "PARA GERAL" %in% gru_chave_localidade(selecionadas)
-  elegiveis <- gru_chave_localidade(preparado$localidades_treino)
-  saidas <- selecionadas[gru_chave_localidade(selecionadas) %in% elegiveis]
-  avisos <- preparado$avisos
-  indisponiveis <- setdiff(gru_chave_localidade(selecionadas), elegiveis)
-  if (length(indisponiveis)) avisos <- c(avisos, paste0("Sem identidade treinada para saida: ", paste(indisponiveis, collapse = ", "), "."))
-  if (estado_solicitado && !"PARA GERAL" %in% elegiveis) stop("Para (Geral) solicitado sem identidade elegivel; origem interrompida.")
-  if (!length(saidas)) stop("Nenhuma identidade solicitada pode emitir previsao.")
-  inicializar_backend_gru(config)
+  preparado <- montar_tensores_gru(amostras, config, covariavel$interna)
+  features <- preparado$n_features
+  elegiveis <- gru_chave_localidade(amostras$localidades_treino)
+  avisos <- character()
   limpar_sessao_gru()
   seed <- inicializar_semente_gru(config)
-  gru_log(config, "ajuste", "uma rede global; seed ", seed, "; corte interno ", preparado$corte_interno$fim_ajuste)
+  gru_log(config, "ajuste", variavel, ": uma rede global; seed ", seed,
+    "; corte interno ", amostras$corte_interno$fim_ajuste)
   inicio_fit <- proc.time()[["elapsed"]]
   ajuste <- ajustar_gru(preparado, config)
   # A inferencia usa apenas metadados; liberar os grandes arrays globais
   # antes da recursao reduz a sobreposicao de memoria R/TensorFlow.
-  preparado$x_treino <- preparado$y_treino <- NULL
-  preparado$x_validacao <- preparado$y_validacao <- NULL
+  preparado <- NULL
   invisible(gc(verbose = FALSE))
   segundos_fit <- proc.time()[["elapsed"]] - inicio_fit
-  gru_log(config, "ajuste", "concluido em ", round(segundos_fit, 2L), " s")
-  p <- gru_periodos(config)
-  datas <- seq(p$inicio_teste, by = "month", length.out = p$meses_teste + as.integer(config$passos_futuro))
+  gru_log(config, "ajuste", variavel, ": concluido em ", round(segundos_fit, 2L), " s")
   resultados <- list()
   for (localidade in saidas) {
-    meta <- preparado$metadados[[match(gru_chave_localidade(localidade), elegiveis)]]
+    chave <- gru_chave_localidade(localidade)
+    meta <- amostras$metadados[[match(chave, elegiveis)]]
     if (!meta$contexto_final_disponivel) {
       aviso <- paste0(localidade, ": contexto final de ", config$lookback, " meses incompleto; historico manteve sua contribuicao ao ajuste.")
       avisos <- c(avisos, aviso); gru_log(config, "previsao", aviso)
-      if (gru_chave_localidade(localidade) == "PARA GERAL" && estado_solicitado) stop(aviso)
+      if (chave == "PARA GERAL") stop(aviso)
       next
     }
-    gru_log(config, "previsao", length(datas), " passos recursivos continuos", localidade = localidade)
+    gru_log(config, "previsao", variavel, ": ", length(datas), " passos recursivos", localidade = localidade)
     valores <- tryCatch(prever_recursivo_gru(ajuste$modelo, meta, datas,
-      preparado$n_features, length(elegiveis), config), error = function(e) {
-      if (gru_chave_localidade(localidade) == "PARA GERAL" && estado_solicitado) stop(e)
+      features, length(elegiveis), config, covariavel = covariavel$externa), error = function(e) {
+      if (chave == "PARA GERAL") stop(e)
       aviso <- paste0(localidade, ": previsao ignorada; ", conditionMessage(e))
       avisos <<- c(avisos, aviso); gru_log(config, "previsao", aviso)
       NULL
@@ -526,40 +582,114 @@ calcular_origem_gru <- function(config, treino_mensal) {
   }
   if (!length(resultados)) stop("Nenhuma previsao GRU disponivel nesta origem.")
   previsoes <- do.call(rbind, resultados); rownames(previsoes) <- NULL
-  perdas <- ajuste$perdas
-  total <- unname(proc.time()[["elapsed"]] - inicio)
-  gru_log(config, "origem", "concluida; ", length(resultados), " localidades previstas; ", round(total, 2L), " s")
-  # Somente dados R simples: nenhuma rede/tensor/callback cruza o PSOCK.
-  list(previsoes = previsoes, perdas = perdas, avisos = avisos,
-    localidades_treino = preparado$localidades_treino,
-    tempos = list(total = total, ajuste = unname(segundos_fit)), seed = seed,
-    corte_interno = preparado$corte_interno)
+  list(previsoes = previsoes, perdas = ajuste$perdas, avisos = avisos,
+    seed = seed, segundos_fit = unname(segundos_fit))
 }
 
-# ---- 11. PAI: JUNTAR REAL/CALENDARIO/COBERTURA SEM ALTERAR A PREVISAO ---------
+# ---- 11. ORIGEM: MESMAS IDENTIDADES E JANELAS PARA REFERENCIA E VARIANTES -----
+calcular_origem_gru <- function(config, treino_mensal, trajetorias = NULL) {
+  inicio <- proc.time()[["elapsed"]]
+  opcoes <- options(OutDec = ".")
+  on.exit(options(opcoes), add = TRUE)
+  config <- utils::modifyList(config_gru_global, config, keep.null = TRUE)
+  amostras <- preparar_amostras_globais_gru(treino_mensal, config)
+  selecionadas <- gru_localidades(treino_mensal, config$localidades)
+  chaves <- gru_chave_localidade(selecionadas)
+  elegiveis <- gru_chave_localidade(amostras$localidades_treino)
+  saidas <- selecionadas[chaves %in% elegiveis]
+  avisos <- amostras$avisos
+  indisponiveis <- setdiff(chaves, elegiveis)
+  if (length(indisponiveis)) avisos <- c(avisos, paste0("Sem identidade treinada para saida: ",
+    paste(indisponiveis, collapse = ", "), "."))
+  if ("PARA GERAL" %in% indisponiveis) stop("Para (Geral) solicitado sem identidade elegivel; origem interrompida.")
+  if (!length(saidas)) stop("Nenhuma identidade solicitada pode emitir previsao.")
+  multivariado <- !is.null(trajetorias)
+  if (multivariado && (!is.list(trajetorias) || length(names(trajetorias)) != length(trajetorias) ||
+      anyNA(names(trajetorias)) || any(!nzchar(names(trajetorias))) ||
+      anyDuplicated(names(trajetorias)) || "REFERENCIA" %in% names(trajetorias))) {
+    stop("Nomeie as trajetorias por covariavel, com identificadores unicos.")
+  }
+  p <- gru_periodos(config)
+  datas <- seq(p$inicio_teste, by = "month", length.out = p$meses_teste + as.integer(config$passos_futuro))
+  inicializar_backend_gru(config)
+  referencia <- ajustar_prever_gru(config, amostras, saidas, datas, "REFERENCIA")
+  previsoes <- referencia$previsoes
+  avisos <- c(avisos, referencia$avisos)
+  segundos_fit <- referencia$segundos_fit
+  if (multivariado) {
+    previsoes$Variavel <- "REFERENCIA"
+    resultados <- list(REFERENCIA = previsoes)
+    for (variavel in names(trajetorias)) {
+      resultado <- tryCatch({
+        covariavel <- preparar_covariavel_gru(amostras, trajetorias[[variavel]], datas, config)
+        ajustar_prever_gru(config, amostras, saidas, datas, variavel, covariavel)
+      }, error = function(e) {
+        aviso <- paste0(variavel, ": variante indisponivel; ", conditionMessage(e))
+        avisos <<- c(avisos, aviso); gru_log(config, "variante", aviso)
+        NULL
+      })
+      if (is.null(resultado)) next
+      resultado$previsoes$Variavel <- variavel
+      resultados[[variavel]] <- resultado$previsoes
+      avisos <- c(avisos, resultado$avisos)
+      segundos_fit <- segundos_fit + resultado$segundos_fit
+    }
+    previsoes <- do.call(rbind, resultados); rownames(previsoes) <- NULL
+  }
+  total <- unname(proc.time()[["elapsed"]] - inicio)
+  gru_log(config, "origem", "concluida; ", length(unique(previsoes$Localidade)),
+    " localidades previstas; ", round(total, 2L), " s")
+  # Somente dados R simples: nenhuma rede/tensor/callback cruza o PSOCK.
+  list(previsoes = previsoes, perdas = referencia$perdas, avisos = avisos,
+    localidades_treino = amostras$localidades_treino,
+    tempos = list(total = total, ajuste = segundos_fit), seed = referencia$seed,
+    corte_interno = amostras$corte_interno)
+}
+
+# ---- 12. PAI: JUNTAR REAL E CALENDARIO SEM ALTERAR A PREVISAO ----------------
 compor_csv_gru <- function(dados_mensais, previsoes, config) {
-  dados_mensais <- gru_validar_mensal(dados_mensais, cobertura = TRUE)
   p <- gru_periodos(config)
   if (!is.data.frame(previsoes) || !all(c("Localidade", "Data", "Previsao_GRU") %in% names(previsoes)) || !nrow(previsoes)) stop("Previsoes GRU sem esquema mensal.")
+  multivariado <- "Variavel" %in% names(previsoes)
+  dados_mensais <- gru_validar_mensal(dados_mensais, cobertura = !multivariado)
   previsoes$Data <- as.Date(previsoes$Data)
-  if (anyNA(previsoes$Data) || any(!is.finite(previsoes$Previsao_GRU)) ||
-      anyDuplicated(data.frame(Localidade = gru_chave_localidade(previsoes$Localidade), Data = previsoes$Data))) stop("Previsoes GRU invalidas/duplicadas.")
+  chaves <- data.frame(Localidade = gru_chave_localidade(previsoes$Localidade), Data = previsoes$Data)
+  colunas_grupo <- "Localidade"
+  if (multivariado) {
+    if (!is.character(previsoes$Variavel) || anyNA(previsoes$Variavel) ||
+        any(!nzchar(trimws(previsoes$Variavel)))) stop("Variavel GRU ausente ou invalida.")
+    chaves$Variavel <- previsoes$Variavel
+    colunas_grupo <- c(colunas_grupo, "Variavel")
+  }
+  if (anyNA(chaves) || any(!nzchar(chaves$Localidade)) ||
+      !is.numeric(previsoes$Previsao_GRU) || any(!is.finite(previsoes$Previsao_GRU)) ||
+      anyDuplicated(chaves)) stop("Previsoes GRU invalidas/duplicadas.")
   horizonte <- seq(p$inicio_teste, by = "month", length.out = p$meses_teste + as.integer(config$passos_futuro))
   calendario <- seq(p$inicio_treino, tail(horizonte, 1L), by = "month")
-  resultados <- lapply(unique(previsoes$Localidade), function(localidade) {
-    parte <- dados_mensais[gru_chave_localidade(dados_mensais$Localidade) == gru_chave_localidade(localidade), , drop = FALSE]
+  locais_mensais <- gru_chave_localidade(dados_mensais$Localidade)
+  grupos <- unique(previsoes[colunas_grupo])
+  resultados <- lapply(seq_len(nrow(grupos)), function(i) {
+    localidade <- grupos$Localidade[i]
+    parte <- dados_mensais[locais_mensais == gru_chave_localidade(localidade), , drop = FALSE]
     if (!nrow(parte)) stop("Localidade prevista ausente na base mensal: ", localidade)
-    prev <- previsoes[previsoes$Localidade == localidade, , drop = FALSE]
+    selecao <- previsoes$Localidade == localidade
+    if (multivariado) selecao <- selecao & previsoes$Variavel == grupos$Variavel[i]
+    prev <- previsoes[selecao, , drop = FALSE]
     prev <- prev[order(prev$Data), , drop = FALSE]
     if (!identical(as.numeric(prev$Data), as.numeric(horizonte))) stop("Horizonte incompleto na previsao de ", localidade)
     idx <- match(calendario, parte$Data)
     real <- parte$Real[idx]; futuro <- calendario > p$fim_teste
     real[futuro] <- NA_real_
+    valores <- prev$Previsao_GRU[match(calendario, prev$Data)]
+    if (multivariado) {
+      return(data.frame(Localidade = localidade, Data = calendario, Real = real,
+        Variavel = grupos$Variavel[i], Previsao_GRU = valores))
+    }
     cobertura <- lapply(c("Municipios_com_registro", "Municipios_com_total_conhecido", "Municipios_esperados"), function(campo) {
       x <- parte[[campo]][idx]; x[futuro] <- NA_real_; x
     })
     data.frame(Localidade = localidade, Data = calendario, Real = real,
-      Previsao_GRU = prev$Previsao_GRU[match(calendario, prev$Data)], AIC = NA_real_, BIC = NA_real_, Modelo = "GRU",
+      Previsao_GRU = valores, AIC = NA_real_, BIC = NA_real_, Modelo = "GRU",
       Particao = ifelse(calendario < p$inicio_teste, "treino", ifelse(futuro, "futuro", "teste")),
       Municipios_com_registro = cobertura[[1L]], Municipios_com_total_conhecido = cobertura[[2L]], Municipios_esperados = cobertura[[3L]])
   })
@@ -567,7 +697,7 @@ compor_csv_gru <- function(dados_mensais, previsoes, config) {
   resultado
 }
 
-# ---- 12. PSOCK: UM BACKEND POR PROCESSO, SEM SERIALIZAR OBJETOS PYTHON --------
+# ---- 13. PSOCK: UM BACKEND POR PROCESSO, SEM SERIALIZAR OBJETOS PYTHON --------
 # Conferir o contrato antes de importar o arquivo no processo novo. O legado
 # executava IO/treino no topo e nao pode ser carregado apenas com uma opcao.
 gru_conferir_script <- function(caminho) {
@@ -582,7 +712,10 @@ gru_conferir_script <- function(caminho) {
     x <- definicoes[[n]]; is.call(x) && identical(x[[1L]], as.name("function"))
   }, logical(1L)))
   possui_guarda <- any(vapply(expressoes, function(x) identical(x, guarda), logical(1L)))
-  if (!identical(definicoes[["gru_versao"]], "GRU-GLOBAL-1-CAUSAL-VALIDACAO") || !possui_funcoes || !possui_guarda) {
+  revisoes <- c("GRU-GLOBAL-1-CAUSAL-VALIDACAO", "GRU-GLOBAL-2-MULTIVARIADO")
+  revisao <- definicoes[["gru_versao"]]
+  if (!is.character(revisao) || length(revisao) != 1L || !revisao %in% revisoes ||
+      !possui_funcoes || !possui_guarda) {
     stop("Atualize o produtor GRU causal junto com o controlador; legado sem guarda foi rejeitado antes de source().")
   }
   invisible(TRUE)
@@ -629,7 +762,7 @@ criar_cluster_gru <- function(processos, script_pre_compilacao, raiz = getwd(), 
   cluster
 }
 
-# ---- 13. PRODUCAO: UM WORKER FRESCO, UMA REDE E ESCRITA SOMENTE NO PAI --------
+# ---- 14. PRODUCAO: UM WORKER FRESCO, UMA REDE E ESCRITA SOMENTE NO PAI --------
 gru_caminho_canonico <- function(caminho) {
   caminho <- path.expand(caminho)
   caminho <- gsub("\\", "/", caminho, fixed = TRUE)
@@ -689,6 +822,6 @@ executar_gru_global <- function(config = config_gru_global, dados_mensais = NULL
     localidades_treino = resultado$localidades_treino))
 }
 
-# ---- 14. ENTRADA: IMPORTACAO SEM IO/BACKEND OU EXECUCAO LOCAL -----------------
+# ---- 15. ENTRADA: IMPORTACAO SEM IO/BACKEND OU EXECUCAO LOCAL -----------------
 if (!isTRUE(getOption("frota.gru.apenas_funcoes", FALSE))) executar_gru_global()
 
