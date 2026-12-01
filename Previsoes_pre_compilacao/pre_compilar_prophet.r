@@ -1,6 +1,6 @@
 # Meta Prophet: registros mensais por municipio e PARA (Geral).
-# Revisao: PROPHET-CRAN-LOCAL-ESTADO-3-VALIDACAO-PARALELA; CSV mensal, erros em runtime.
-# Base consultada: GitHub publicacao-codigo, 8686bc2679b2d0ec2d500f01eb54e74f1dcdd8ab.
+# Revisao: PROPHET-CRAN-LOCAL-ESTADO-4-REGRESSORES; CSV mensal.
+# Base consultada: GitHub publicacao-codigo, 082d0c68c811598a97ca65ced1ce48c5527041e8.
 # Executar EXCLUSIVAMENTE no R local, na raiz do projeto Windows/VS Code:
 # source("Previsoes_pre_compilacao/pre_compilar_prophet.r", encoding = "UTF-8")
 # Ou: Rscript --vanilla Previsoes_pre_compilacao/pre_compilar_prophet.r
@@ -16,6 +16,7 @@
 # Prophet preve as datas diretamente: nao ha realimentacao recursiva de previsoes.
 # Na validacao, o controlador substitui inicio/fim do treino, meses de teste e
 # destino; reutiliza seis processos PSOCK por localidade entre as janelas.
+# O controlador multivariado fornece a regressora e sua trajetoria mensal.
 # So o PAI grava CSV. O cluster emprestado e encerrado pelo controlador.
 #
 # Regra operacional: minimo 24 meses conhecidos, abrangendo os 12 meses do ano.
@@ -125,29 +126,61 @@ ler_mensal_prophet <- function(config) {
 }
 
 # =============================================================================
-# ETAPA 07 — AJUSTE EFETIVO DO PROPHET
-# Entrada: tabela ds/y contendo apenas quantidades conhecidas anteriores ao teste.
-# Operacao: ajustar tendencia linear por trechos e a sazonalidade configurada.
-# Saida: um modelo independente, sem intervalos simulados ou arquivos de modelo.
-# Regra: manter y em nivel, aceitar zero, nao adicionar feriados ou regressores.
+# ETAPA 07 — AMOSTRA DO TREINO E AJUSTE DO PROPHET
+# A amostra ds/y preserva as datas e as quantidades conhecidas, inclusive zeros.
+# Se houver regressora, registra-la no modelo antes do ajuste.
 # =============================================================================
-ajustar_prophet <- function(treino, config) {
+preparar_treino_prophet <- function(historico, minimo_treino) {
+  conhecidos <- is.finite(historico$Real)
+  meses <- unique(as.integer(format(historico$Data[conhecidos], "%m")))
+  if (sum(conhecidos) < minimo_treino || length(meses) < 12L) {
+    stop("historico insuficiente: ", sum(conhecidos), " meses conhecidos e ",
+      length(meses), "/12 meses do ano representados.")
+  }
+  data.frame(ds = historico$Data[conhecidos], y = historico$Real[conhecidos])
+}
+
+ajustar_prophet <- function(treino, config, regressora = NULL) {
   set.seed(config$seed)
-  argumentos <- c(list(df = treino), config$parametros,
-    list(seed = config$seed, refresh = 0L))
-  do.call(prophet::prophet, argumentos)
+  if (is.null(regressora)) {
+    argumentos <- c(list(df = treino), config$parametros,
+      list(seed = config$seed, refresh = 0L))
+    return(do.call(prophet::prophet, argumentos))
+  }
+  if (!is.character(regressora) || length(regressora) != 1L ||
+      is.na(regressora) || regressora %in% c("ds", "y") ||
+      !regressora %in% names(treino)) {
+    stop("Informe o nome da coluna regressora do treino.")
+  }
+  valores <- treino[[regressora]]
+  if (!is.numeric(valores) || any(!is.finite(valores))) {
+    stop("Regressora com valores invalidos no treino.")
+  }
+  if (length(unique(valores)) < 2L) stop("Regressora constante nas datas de treino do Prophet.")
+
+  # A sazonalidade continua controlada pelos parametros do produtor.
+  # Usar efeito aditivo e escalas estimadas pelo Prophet no treino da rodada.
+  modelo <- do.call(prophet::prophet, utils::modifyList(config$parametros, list(fit = FALSE)))
+  modelo <- prophet::add_regressor(modelo, name = regressora, mode = "additive", standardize = "auto")
+  prophet::fit.prophet(modelo, df = treino, seed = config$seed, refresh = 0L)
 }
 
 # =============================================================================
 # ETAPA 08 — PREVISAO DIRETA DA GRADE MENSAL FIXA
-# Entrada: modelo ajustado e datas explicitas do teste/futuro.
+# Entrada: modelo ajustado, datas explicitas e valores da regressora, se houver.
 # Operacao: prever yhat nessas datas; conferir alinhamento e valores finitos.
 # Saida: quantidades mensais; corte em zero apenas na saida e contagem no console.
 # Regra: nao usar grade diaria, integrar diferencas, aplicar expm1 ou realimentar y.
 # =============================================================================
-prever_mensal_prophet <- function(modelo, datas) {
+prever_mensal_prophet <- function(modelo, datas, regressora = NULL, valores = NULL) {
   datas <- as.Date(datas)
   futuro <- data.frame(ds = datas)
+  if (!is.null(regressora)) {
+    if (!is.numeric(valores) || length(valores) != length(datas) || any(!is.finite(valores))) {
+      stop("Regressora sem valor finito para cada data de previsao.")
+    }
+    futuro[[regressora]] <- valores
+  }
   # predict.prophet recebe df. newdata fica em ... e seria ignorado: nesse caso
   # o pacote preve o proprio historico, e nao as datas de teste/futuro pedidas.
   previsto <- stats::predict(modelo, df = futuro)
@@ -216,7 +249,8 @@ prophet_serie_local <- function(mensal, localidade, periodos) {
 
 # ---- 5. PAI: GRAVACAO UNICA E SUBSTITUICAO SEGURA DO CSV ----------------------
 gravar_csv_prophet <- function(previsoes, saida) {
-  if (!nrow(previsoes) || anyDuplicated(previsoes[c("Localidade", "Data")])) {
+  chave <- c("Localidade", "Data", if ("Variavel" %in% names(previsoes)) "Variavel")
+  if (!nrow(previsoes) || anyDuplicated(previsoes[chave])) {
     stop("Previsoes vazias ou com datas duplicadas; CSV anterior preservado.")
   }
   dir.create(dirname(saida), recursive = TRUE, showWarnings = FALSE)
@@ -257,15 +291,11 @@ prever_localidade_prophet <- function(mensal, localidade, periodos, futuro, conf
     serie <- prophet_serie_local(mensal, localidade, periodos)
     teste <- serie$Data >= periodos$inicio_teste
     historico <- serie[!teste, , drop = FALSE]
-    conhecidos <- is.finite(historico$Real)
-    meses <- unique(as.integer(format(historico$Data[conhecidos], "%m")))
-    if (sum(conhecidos) < config$minimo_treino || length(meses) < 12L) {
-      stop("historico insuficiente: ", sum(conhecidos), " meses conhecidos e ",
-        length(meses), "/12 meses do ano representados.")
-    }
-    ultimo <- max(historico$Data[conhecidos])
-    if (any(!conhecidos)) message(sum(!conhecidos), " meses de treino ausentes; sem imputacao.")
-    message("treino com ", sum(conhecidos), " observacoes; ultimo mes conhecido ", ultimo, ".")
+    treino <- preparar_treino_prophet(historico, config$minimo_treino)
+    ultimo <- max(treino$ds)
+    ausentes <- nrow(historico) - nrow(treino)
+    if (ausentes > 0L) message(ausentes, " meses de treino ausentes; sem imputacao.")
+    message("treino com ", nrow(treino), " observacoes; ultimo mes conhecido ", ultimo, ".")
     if (ultimo < tail(historico$Data, 1L)) {
       message("historico termina antes do corte; horizonte permanece fixo em ", periodos$inicio_teste, ".")
     }
@@ -275,7 +305,6 @@ prever_localidade_prophet <- function(mensal, localidade, periodos, futuro, conf
     }
     # 6.2. Mesmo modelo do checkpoint, somente valores conhecidos do treino.
     # Nao comprimir datas, imputar NA, diferenciar ou inserir valores do teste.
-    treino <- data.frame(ds = historico$Data[conhecidos], y = historico$Real[conhecidos])
     modelo <- ajustar_prophet(treino, config)
     datas_prever <- c(periodos$datas_teste, futuro)
     pred <- prever_mensal_prophet(modelo, datas_prever)
@@ -312,7 +341,7 @@ prever_localidade_prophet <- function(mensal, localidade, periodos, futuro, conf
   })
   segundos <- unname(proc.time()[["elapsed"]] - inicio)
   if (is.null(erro)) {
-    prophet_log_progresso(localidade, periodos, "concluido; ", sum(conhecidos),
+    prophet_log_progresso(localidade, periodos, "concluido; ", nrow(treino),
       " observacoes no treino; ", round(segundos, 2L), " s")
   } else prophet_log_progresso(localidade, periodos, "ignorado; ", erro,
     " (", round(segundos, 2L), " s)")

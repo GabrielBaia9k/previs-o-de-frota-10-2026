@@ -1,6 +1,6 @@
 # ==============================================================================
-# pre_compilar_LSTM.r | LSTM-LOCAL-3-CAUSAL-VALIDACAO
-# Base: GitHub publicacao-codigo, 31e3667bc0f291db3c4ae0e2ff811d4712aa67f1.
+# pre_compilar_LSTM.r | LSTM-LOCAL-4-MULTIVARIADA
+# Base: GitHub publicacao-codigo, 082d0c68c811598a97ca65ced1ce48c5527041e8.
 # Executar somente no Windows/VS Code, na raiz do projeto:
 # source("Previsoes_pre_compilacao/pre_compilar_LSTM.r", encoding = "UTF-8")
 # Nunca executar produtores/treinamentos/testes de previsao na nuvem.
@@ -29,7 +29,7 @@
 # ==============================================================================
 
 # ---- 1. CONFIGURACAO CENTRAL DO PRODUTOR --------------------------------------
-lstm_versao <- "LSTM-LOCAL-3-CAUSAL-VALIDACAO"
+lstm_versao <- "LSTM-LOCAL-4-MULTIVARIADA"
 
 config_lstm_local <- list(
   entrada = "data/veiculos_por_mes_municipio.csv",
@@ -564,6 +564,40 @@ preparar_treino_lstm <- function(serie, periodos, config) {
       escala_constante = escala_constante))
 }
 
+# A covariavel entra como ultimo atributo da sequencia. Se o alvo corresponde
+# ao indice t, o residuo percorre t-lookback a t-1 e a covariavel percorre
+# t-lookback+1 a t. Assim o ultimo passo recebe a covariavel do mes previsto.
+adicionar_covariavel_lstm <- function(preparado, covariavel) {
+  valores <- covariavel$Valor[match(preparado$datas_historico, covariavel$Data)]
+  lookback <- dim(preparado$x_treino)[2L]
+  indices_covariavel <- function(alvos) outer(alvos, seq.int(1L - lookback, 0L), "+")
+  treino <- indices_covariavel(preparado$indices_treino)
+  validacao <- indices_covariavel(preparado$indices_validacao)
+  usados_treino <- valores[unique(as.vector(treino))]
+  if (any(!is.finite(c(usados_treino, valores[validacao])))) {
+    stop("Covariavel sem valor em janela de treino ou validacao interna.")
+  }
+  media <- mean(usados_treino)
+  desvio <- stats::sd(usados_treino)
+  if (!is.finite(media) || !is.finite(desvio) || desvio <= 0) {
+    stop("Covariavel constante ou com escala invalida no treino interno.")
+  }
+  normalizados <- (valores - media) / desvio
+  anexar <- function(x, indices) {
+    dimensoes <- dim(x)
+    n_atributos <- dimensoes[3L]
+    tensor <- array(NA_real_, dim = c(dimensoes[1:2], n_atributos + 1L))
+    tensor[, , seq_len(n_atributos)] <- x
+    tensor[, , n_atributos + 1L] <- normalizados[indices]
+    if (any(!is.finite(tensor))) stop("Tensor com covariavel nao finita.")
+    tensor
+  }
+  preparado$x_treino <- anexar(preparado$x_treino, treino)
+  preparado$x_validacao <- anexar(preparado$x_validacao, validacao)
+  preparado$preparacao$escala_covariavel <- list(media = media, desvio = desvio)
+  preparado
+}
+
 # ---- MODELAGEM 2. DIAGNOSTICO DOS GRADIENTES, SOMENTE NO BLOCO DE TREINO --------
 # Mesmo diagnostico do produtor publicado: gradientes no estado atual, sem
 # apply_gradients(). Os tensores e o callback nunca saem do processo da rede.
@@ -623,23 +657,28 @@ criar_callback_gradientes_lstm <- function(modelo, x_treino, y_treino) {
 }
 
 # ---- MODELAGEM 3. AJUSTE UNICO, PERDAS E GRADIENTES POR EPOCA ------------------
-ajustar_lstm <- function(preparado, config) {
+ajustar_lstm <- function(preparado, config, monitorar_gradientes = TRUE) {
   p <- config$parametros
-  modelo <- keras3::keras_model_sequential(input_shape = c(as.integer(config$lookback), 13L))
+  forma <- dim(preparado$x_treino)[-1L]
+  if (length(forma) != 2L || !identical(forma, dim(preparado$x_validacao)[-1L])) {
+    stop("Tensores de treino e validacao com formas incompativeis.")
+  }
+  modelo <- keras3::keras_model_sequential(input_shape = forma)
   modelo <- keras3::layer_lstm(modelo, units = as.integer(p$unidades))
   modelo <- keras3::layer_dense(modelo, units = 1L)
   keras3::compile(modelo, loss = "mse",
     optimizer = keras3::optimizer_adam(learning_rate = p$taxa_aprendizado))
   # As mesmas amostras usadas pelo optimizer sao usadas no diagnostico;
   # nao calcular outro arredondamento do validation_split para o callback.
-  monitor <- criar_callback_gradientes_lstm(modelo,
-    preparado$x_treino, preparado$y_treino)
+  monitor <- if (isTRUE(monitorar_gradientes)) {
+    criar_callback_gradientes_lstm(modelo, preparado$x_treino, preparado$y_treino)
+  } else NULL
   history <- keras3::fit(modelo, x = preparado$x_treino,
     y = matrix(preparado$y_treino, ncol = 1L),
     epochs = as.integer(p$epocas), batch_size = as.integer(p$tamanho_lote),
     validation_data = list(preparado$x_validacao,
       matrix(preparado$y_validacao, ncol = 1L)),
-    callbacks = list(monitor$callback), shuffle = FALSE,
+    callbacks = if (is.null(monitor)) list() else list(monitor$callback), shuffle = FALSE,
     verbose = as.integer(p$verbose))
   metricas <- history$metrics
   loss <- as.numeric(metricas[["loss"]])
@@ -647,7 +686,7 @@ ajustar_lstm <- function(preparado, config) {
     rep(NA_real_, length(loss))
   if (!length(loss) || length(loss) != length(val_loss)) stop("Historico de perdas inconsistente.")
   perdas <- data.frame(Epoca = seq_along(loss), Loss = loss, Val_Loss = val_loss)
-  gradientes <- monitor$estado$dados
+  gradientes <- if (is.null(monitor)) lstm_gradientes_vazios() else monitor$estado$dados
   if (anyDuplicated(gradientes$Epoca)) stop("Historico de gradientes com epocas duplicadas.")
   list(modelo = modelo, perdas = perdas, gradientes = gradientes)
 }
@@ -659,7 +698,7 @@ prever_passo_lstm <- function(modelo, x) {
   as.numeric(keras3::predict_on_batch(modelo, x = x))
 }
 
-prever_recursivo_lstm <- function(modelo, preparado, datas, config) {
+prever_recursivo_lstm <- function(modelo, preparado, datas, config, covariavel = NULL) {
   if (!inherits(datas, "Date") || anyNA(datas)) stop("Datas de previsao invalidas.")
   if (!length(datas)) return(numeric())
   historico <- preparado$historico_residual_norm
@@ -676,21 +715,31 @@ prever_recursivo_lstm <- function(modelo, preparado, datas, config) {
   meses_historico <- as.integer(format(tail(datas_historico, l), "%m"))
   sequencia <- cbind(tail(historico, l), diag(12L)[meses_historico, , drop = FALSE])
   prep <- preparado$preparacao
+  escala <- prep$escala_covariavel
+  if (is.null(escala) != is.null(covariavel)) stop("Forneca a covariavel usada no ajuste da rede.")
+  if (!is.null(escala)) {
+    datas_covariavel <- c(tail(datas_historico, l)[-1L], datas)
+    valores <- covariavel$Valor[match(datas_covariavel, covariavel$Data)]
+    covariavel_norm <- (valores - escala$media) / escala$desvio
+    if (any(!is.finite(covariavel_norm))) stop("Covariavel incompleta no contexto ou na previsao.")
+    sequencia <- cbind(sequencia, covariavel_norm[seq_len(l)])
+  }
   tendencia <- as.numeric(stats::predict(prep$modelo_tendencia,
     newdata = data.frame(t_index = length(historico) + seq_along(datas))))
   if (any(!is.finite(tendencia))) stop("Tendencia extrapolada nao finita.")
   previstos <- numeric(length(datas))
   for (i in seq_along(datas)) {
-    x <- array(sequencia, dim = c(1L, l, 13L))
+    x <- array(sequencia, dim = c(1L, l, ncol(sequencia)))
     pred <- prever_passo_lstm(modelo, x)
     if (length(pred) != 1L || !is.finite(pred)) stop("Saida nao finita da rede no horizonte ", i, ".")
     previstos[i] <- tendencia[i] + pred * prep$desvio_res + prep$media_res
-    # Realimentar somente o residuo normalizado PREVISTO e o mes conhecido.
-    # Real de 2025 nao e parametro desta funcao. O passo de janeiro/2026
-    # continua a mesma sequencia, sem reiniciar com observacoes daquele teste.
-    mes <- as.integer(format(datas[i], "%m"))
-    nova_linha <- c(pred, diag(12L)[mes, ])
-    sequencia <- rbind(sequencia[-1L, , drop = FALSE], nova_linha)
+    if (i < length(datas)) {
+      # O proximo passo combina o residuo previsto e a covariavel projetada
+      # para o novo mes-alvo, usando a escala estimada no treino interno.
+      mes <- as.integer(format(datas[i], "%m"))
+      nova_linha <- c(pred, diag(12L)[mes, ], if (!is.null(escala)) covariavel_norm[l + i])
+      sequencia <- rbind(sequencia[-1L, , drop = FALSE], nova_linha)
+    }
   }
   if (any(!is.finite(previstos))) stop("Previsao reconstruida nao finita.")
   # Preservar a escala original sem log, truncamento ou crescimento imposto.

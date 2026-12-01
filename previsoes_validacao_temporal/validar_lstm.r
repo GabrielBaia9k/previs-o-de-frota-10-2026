@@ -1,7 +1,7 @@
-# VALIDACAO-LSTM-1-PSOCK-6-CAUSAL
+# VALIDACAO-LSTM-2-PSOCK-6-COMPATIBILIDADE
 # Executar somente no R local, na raiz do projeto Windows/VS Code:
 # source("previsoes_validacao_temporal/validar_lstm.r", encoding = "UTF-8")
-# Copiar tambem config_validacao_temporal.r e pre_compilar_LSTM.r revisao3.
+# Copiar tambem config_validacao_temporal.r e pre_compilar_LSTM.r revisao 3 ou 4.
 # Configuracao comum de anos/localidades/processos: bloco inicial do auxiliar.
 # Hiperparametros/preparacao pertencem ao produtor. Este controlador define
 # recortes, coordena um cluster reutilizado e grava um CSV por origem no PAI.
@@ -32,7 +32,8 @@ vll_carregar_produtor <- function(caminho) {
     is.symbol(x[[2L]]), expressoes)
   definicoes <- stats::setNames(lapply(atribuicoes, function(x) x[[3L]]),
     vapply(atribuicoes, function(x) as.character(x[[2L]]), character(1L)))
-  revisao <- "LSTM-LOCAL-3-CAUSAL-VALIDACAO"
+  revisoes <- c("LSTM-LOCAL-3-CAUSAL-VALIDACAO", "LSTM-LOCAL-4-MULTIVARIADA")
+  revisao <- definicoes[["lstm_versao"]]
   obrigatorias <- c("ler_mensal_lstm", "lstm_validar_mensal", "lstm_localidades",
     "lstm_periodos", "resolver_python_lstm", "criar_cluster_lstm", "executar_lstm_local")
   funcoes <- vapply(obrigatorias, function(n) {
@@ -44,8 +45,9 @@ vll_carregar_produtor <- function(caminho) {
   config_ast <- definicoes[["config_lstm_local"]]
   flag <- is.call(config_ast) && identical(config_ast[[1L]], as.name("list")) &&
     "salvar_historicos" %in% names(as.list(config_ast))
-  if (!identical(definicoes[["lstm_versao"]], revisao) || !all(funcoes) || !possui_guarda || !flag) {
-    stop("Substitua ", caminho, " pela revisao ", revisao,
+  if (!is.character(revisao) || length(revisao) != 1L || !revisao %in% revisoes ||
+      !all(funcoes) || !possui_guarda || !flag) {
+    stop("Substitua ", caminho, " por ", paste(revisoes, collapse = " ou "),
       "; produtor sem interface causal de validacao/controle de historicos. ",
       "Nenhum script do produtor foi executado.", call. = FALSE)
   }
