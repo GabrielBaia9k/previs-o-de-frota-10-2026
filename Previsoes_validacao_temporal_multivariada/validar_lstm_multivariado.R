@@ -1,8 +1,7 @@
 # VALIDACAO-LSTM-MULTIVARIADO-1
 # Base: GitHub publicacao-codigo, 082d0c68c811598a97ca65ced1ce48c5527041e8.
 # Executar somente no Windows/VS Code, na raiz do projeto.
-# source("Previsoes_validacao_temporal_multivariada/validar_lstm_multivariado.R",
-#        encoding = "UTF-8")
+# source("Previsoes_validacao_temporal_multivariada/validar_lstm_multivariado.R",encoding = "UTF-8")
 # Os CSVs desta validacao sao a entrada de compilar_resultados_validacao.R.
 
 # ---- 1. Configuração e recortes ----------------------------------------------

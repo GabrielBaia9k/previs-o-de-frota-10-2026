@@ -1,8 +1,7 @@
 # VALIDACAO-GRU-MULTIVARIADO-1
 # Base: GitHub publicacao-codigo, 082d0c68c811598a97ca65ced1ce48c5527041e8.
 # Executar somente no Windows/VS Code, na raiz do projeto.
-# source("Previsoes_validacao_temporal_multivariada/validar_gru_multivariado.R",
-#        encoding = "UTF-8")
+# source("Previsoes_validacao_temporal_multivariada/validar_gru_multivariado.R",encoding = "UTF-8")
 # Usar o produtor GRU global 2 e o controlador validar_gru.r da mesma entrega.
 
 # ---- 1. Configuracao e auxiliares compartilhados -----------------------------
